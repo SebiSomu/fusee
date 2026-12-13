@@ -1,6 +1,7 @@
 import { effect, batch, signal, microEffect, untrack, runDetached } from '../core/signal.js'
 import { createEventHandler, registerDelegatedEvent, isDelegatedEvent } from '../core/event-delegation.js'
 import { resolveElementProperty } from '../core/element-props.js'
+import { reconcileKeyed } from '../core/reconcile.js'
 
 export { effect as _effect, batch as _batch }
 
@@ -194,12 +195,31 @@ export function hFor(sourceGetter, renderItem, keyFn, plainItems = false) {
     const anchor  = document.createComment('f-for')
     const effects = []
 
-    let keyedMap = new Map()
+    let entries = []
     let oldKeys  = []
+    let oldList  = []
     let _keyEvalCurrent = null
     const keyEvaluatorGetter = () => _keyEvalCurrent
     keyEvaluatorGetter.isSignal = true
     const mounted = _createMountTracker()
+
+    // Row operations for the shared keyed reconciler (reconcile.js).
+    const rowOps = {
+        create(item, i) {
+            if (plainItems) {
+                // Detached: otherwise every row's effects are registered as children of this
+                // list effect and stay reachable after the row is removed.
+                return { fnode: runDetached(() => renderItem(item, i)), itemSignal: null, item }
+            }
+            const itemSignal = signal(item)
+            return { fnode: runDetached(() => renderItem(itemSignal, i)), itemSignal, item }
+        },
+        update: (entry, item) => _setItem(entry, item),
+        insert: (parent, entry, ref) => insertFNode(parent, entry.fnode, ref),
+        remove: (entry) => _unmountNodes([entry.fnode]),
+        node: (entry) => entry.fnode.node,
+        clearAll: (parent, rows) => _clearRows(parent, rows),
+    }
 
     const cleanup = effect(() => {
         mounted.track()
@@ -221,128 +241,29 @@ export function hFor(sourceGetter, renderItem, keyFn, plainItems = false) {
             newKeys[i] = key === undefined ? i : key
         }
 
-        if (newKeys.length === 0 && keyedMap.size > 0) {
-            _clearRows(parent, keyedMap)
-            keyedMap = new Map()
-            oldKeys  = newKeys
-            return
-        }
-
-        if (oldKeys.length === newKeys.length) {
-            let identical = true
-            for (let i = 0; i < newKeys.length; i++) {
-                if (oldKeys[i] !== newKeys[i]) { identical = false; break }
-            }
-            if (identical) {
-                for (let i = 0; i < list.length; i++) {
-                    _setItem(keyedMap.get(newKeys[i]), list[i])
-                }
-                return
-            }
-        }
-
-        if (oldKeys.length === newKeys.length) {
-            let diffA = -1, diffB = -1, diffCount = 0
-            for (let i = 0; i < newKeys.length; i++) {
-                if (oldKeys[i] !== newKeys[i]) {
-                    if (diffCount === 0) {
-                        diffA = i
-                    } else if (diffCount === 1) {
-                        diffB = i
-                    }
-                    diffCount++
-                    if (diffCount > 2) 
-                        break
-                }
-            }
-            if (diffCount === 2 && oldKeys[diffA] === newKeys[diffB] && oldKeys[diffB] === newKeys[diffA]) {
-                const entryA = keyedMap.get(oldKeys[diffA])
-                const entryB = keyedMap.get(oldKeys[diffB])
-                const nodeA = entryA.fnode.node
-                const nodeB = entryB.fnode.node
-                const refA = nodeA.nextSibling
-                const parentEl = nodeA.parentNode
-                parentEl.insertBefore(nodeA, nodeB.nextSibling)
-                parentEl.insertBefore(nodeB, refA)
-                // The two rows traded places: each keeps its key and receives the item now at its new index.
-                _setItem(entryA, list[diffB])
-                _setItem(entryB, list[diffA])
-                oldKeys = newKeys
-                return
-            }
-        }
-
-        const newMap = new Map()
-
-        for (let i = 0; i < list.length; i++) {
-            const item = list[i]
-            const key  = newKeys[i]
-
-            const exists = keyedMap.get(key)
-            if (exists) {
-                _setItem(exists, item)
-                newMap.set(key, exists)
-            } else if (plainItems) {
-                // Detached: otherwise every row's effects are registered as children of this
-                // list effect and stay reachable after the row is removed.
-                const fnode = runDetached(() => renderItem(item, i))
-                newMap.set(key, { fnode, key, itemSignal: null })
-            } else {
-                const itemSignal = signal(item)
-                const fnode = runDetached(() => renderItem(itemSignal, i))
-                newMap.set(key, { fnode, key, itemSignal })
-            }
-        }
-
-        for (const [key, entry] of keyedMap) {
-            if (!newMap.has(key)) {
-                _unmountNodes([entry.fnode])
-            }
-        }
-
-        const newEntries = newKeys.map(k => newMap.get(k))
-        const oldIndexOf = new Map()
-        oldKeys.forEach((k, i) => oldIndexOf.set(k, i))
-
-        const posMap = newEntries.map(entry => {
-            const idx = oldIndexOf.get(entry.key)
-            return idx === undefined ? -1 : idx
-        })
-
-        const lisIndices = _getLIS(posMap)
-        let lisPtr = lisIndices.length - 1
-
-        for (let i = newEntries.length - 1; i >= 0; i--) {
-            const entry = newEntries[i]
-            const ref = i === newEntries.length - 1 ? anchor : newEntries[i + 1].fnode.node
-            const inLis = lisPtr >= 0 && i === lisIndices[lisPtr]
-
-            if (inLis) {
-                lisPtr--
-                if (!entry.fnode.node.parentNode) {
-                    insertFNode(parent, entry.fnode, ref)
-                }
-            } else if (entry.fnode.node.nextSibling !== ref || !entry.fnode.node.parentNode) {
-                insertFNode(parent, entry.fnode, ref)
-            }
-        }
-
-        keyedMap = newMap
-        oldKeys  = newKeys
+        // Item signals are written while rows are matched; untracked so this list effect
+        // does not subscribe to them.
+        // Rows whose item is the same object as last time are skipped without a call, unless
+        // the array itself is the one from last time (it may have been changed in place).
+        const previousItems = list === oldList ? null : oldList
+        entries = untrack(() => reconcileKeyed(parent, anchor, entries, oldKeys, newKeys, list, rowOps, previousItems))
+        oldKeys = newKeys
+        oldList = list
     })
 
     effects.push(() => {
         cleanup()
-        _unmountNodes([...keyedMap.values()].map(e => e.fnode))
-        keyedMap = new Map()
-        oldKeys  = []
+        _unmountNodes(entries.map(e => e.fnode))
+        entries = []
+        oldKeys = []
+        oldList = []
     })
 
     return {
         node: anchor,
         effects,
         _isFor: true,
-        _getNodes: () => [...keyedMap.values()].map(e => e.fnode),
+        _getNodes: () => entries.map(e => e.fnode),
         _afterInsert: mounted.resume,
     }
 }
@@ -352,8 +273,8 @@ export function hFor(sourceGetter, renderItem, keyFn, plainItems = false) {
  * in one operation instead of one removeChild per row, and its other nodes (the anchor, template
  * whitespace, text) are put back in order.
  */
-function _clearRows(parent, keyedMap) {
-    const fnodes = [...keyedMap.values()].map(e => e.fnode)
+function _clearRows(parent, rows) {
+    const fnodes = rows.map(e => e.fnode)
     const rowsAreElements = fnodes.every(f => f.node.nodeType === 1)
 
     if (rowsAreElements && parent.childElementCount === fnodes.length) {
@@ -369,11 +290,16 @@ function _clearRows(parent, keyedMap) {
     _unmountNodes(fnodes)
 }
 
-/** Updates a keyed row's item signal without subscribing the list effect to it. */
+/**
+ * Gives a kept row its item. The row remembers the item it last got, so an unchanged row
+ * costs one comparison (every row of a long list is checked on each change) and the item
+ * signal is only touched when the item really changed.
+ */
 function _setItem(entry, item) {
-    // Plain rows are keyed by the item itself: same key, same item, nothing to update.
-    if (entry.itemSignal === null) return
-    if (untrack(entry.itemSignal) !== item) entry.itemSignal(item)
+    if (entry.item === item) return
+    entry.item = item
+    // Plain rows are keyed by the item itself, so they never get here with a new item.
+    if (entry.itemSignal !== null) entry.itemSignal(item)
 }
 
 /**
@@ -407,41 +333,6 @@ export function insertFNode(parent, fnode, ref = null) {
         }
     }
     if (typeof fnode._afterInsert === 'function') fnode._afterInsert()
-}
-
-function _getLIS(arr) {
-    const p = arr.slice()
-    const result = []
-
-    for (let i = 0; i < arr.length; i++) {
-        if (arr[i] === -1) continue
-
-        if (result.length === 0 || arr[result[result.length - 1]] < arr[i]) {
-            p[i] = result.length ? result[result.length - 1] : -1
-            result.push(i)
-            continue
-        }
-
-        let lo = 0, hi = result.length - 1
-        while (lo < hi) {
-            const mid = (lo + hi) >> 1
-            if (arr[result[mid]] < arr[i]) lo = mid + 1
-            else hi = mid
-        }
-        if (arr[i] < arr[result[lo]]) {
-            p[i] = lo > 0 ? result[lo - 1] : -1
-            result[lo] = i
-        }
-    }
-
-    let u = result.length
-    let v = u > 0 ? result[u - 1] : -1
-    const seq = new Array(u)
-    while (u-- > 0) {
-        seq[u] = v
-        v = p[v]
-    }
-    return seq
 }
 
 /** Marks a slots object whose outlets must stay native `<slot>` elements (shadow DOM). */
