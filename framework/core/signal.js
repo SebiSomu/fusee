@@ -545,6 +545,73 @@ export function computed(fn) {
     return accessor
 }
 
+/** A per-key node of selector(): removes itself from its selector once nothing reads it. */
+class SelectorKeyNode extends SignalNode {
+    constructor(value, key, nodes) {
+        super(value)
+        this._key = key
+        this._nodes = nodes
+    }
+
+    _unsubscribe(link) {
+        super._unsubscribe(link)
+        if (this._targets === null) this._nodes.delete(this._key)
+    }
+}
+
+/**
+ * Creates a keyed "is this the one?" check over a source: `isSelected(key)` is true when
+ * `equals(key, source())`. Each reader subscribes to its own key only, so when the source
+ * changes just the readers of the old and the new key re-run, instead of every reader
+ * (Solid's createSelector). Typical use: `const isSelected = selector(selectedId)` and
+ * `:class="isSelected(row.id) ? 'active' : ''"` in a list.
+ * With a custom `equals`, every key in use is checked on each change.
+ */
+export function selector(source, equals = Object.is) {
+    const nodes = new Map()
+    let current
+    let initialized = false
+
+    const stop = effect(() => {
+        const next = source()
+        if (!initialized) {
+            initialized = true
+            current = next
+            return
+        }
+        const previous = current
+        current = next
+        if (Object.is(previous, next)) return
+        if (equals === Object.is) {
+            nodes.get(previous)?._write(false)
+            nodes.get(next)?._write(true)
+        } else {
+            for (const [key, node] of nodes) node._write(!!equals(key, next))
+        }
+    })
+
+    function isSelected(key) {
+        // Outside a reader: compare with the source directly (never stale inside a batch).
+        if (evalContext === null) return !!equals(key, untrack(source))
+        // A computed nobody subscribes to does not subscribe to its sources either; it depends
+        // on the source itself, so no per-key node is left behind.
+        if (!(evalContext._flags & TRACKING)) return !!equals(key, source())
+        let node = nodes.get(key)
+        if (node === undefined) {
+            node = new SelectorKeyNode(!!equals(key, current), key, nodes)
+            nodes.set(key, node)
+        }
+        return node._read()
+    }
+
+    isSelected.dispose = () => {
+        stop()
+        nodes.clear()
+    }
+
+    return isSelected
+}
+
 /** Evaluates a callback without recording signal reads as dependencies. */
 export function untrack(fn) {
     const prevContext = evalContext

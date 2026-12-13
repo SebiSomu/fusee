@@ -1,5 +1,8 @@
 // Auto-import preset for unplugin-auto-import: every public name, mapped to the entry
 // point that exports it. Add-ons (FREL, Comet) are not auto-imported; import them explicitly.
+// `selector` is not auto-imported either: it is a common variable and parameter name
+// (`querySelector(selector)`), and the plugin would add a framework import to every file
+// that uses it. Import it explicitly: `import { selector } from 'fusee-framework'`.
 export const FuseePreset = {
     'fusee-framework': [
         'signal', 'computed', 'effect', 'watch',

@@ -98,6 +98,19 @@ export declare function signal<T extends any[]>(initialValue: T): ArraySignalAcc
 export declare function signal<T>(initialValue: T): SignalAccessor<T>
 export declare function effect(fn: () => void): () => void
 export declare function computed<T>(fn: () => T): Computed<T>
+
+/** `isSelected(key)` from selector(): true when the key matches the source's current value. */
+export interface Selector<K> {
+    (key: K): boolean
+    /** Stops tracking the source (also done when the owning component unmounts). */
+    dispose(): void
+}
+/**
+ * Keyed "is this the one?" check over a source. Each reader subscribes to its own key, so a
+ * change re-runs only the readers of the old and the new key. `equals(key, value)` defaults
+ * to Object.is; with a custom one, every key in use is checked on each change.
+ */
+export declare function selector<T, K = T>(source: () => T, equals?: (key: K, value: T) => boolean): Selector<K>
 export declare function batch<T>(fn: () => T): T
 export declare function untrack<T>(fn: () => T): T
 /** Runs fn outside any tracking effect and owner; effects it creates outlive the caller's effect. */

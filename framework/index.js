@@ -13,7 +13,7 @@
 
 export const emit = () => console.warn('[framework] emit() can only be used inside component setup()')
 
-export { signal, computed, effect, batch, untrack, inspect, watch, onCleanup, resource, createSuspense, scheduleAsyncJob } from './core/signal.js'
+export { signal, computed, selector, effect, batch, untrack, inspect, watch, onCleanup, resource, createSuspense, scheduleAsyncJob } from './core/signal.js'
 export { defineResource } from './core/resource.js'
 export { defineComponent } from './core/component.js'
 export { defineCompiledComponent, defineAsyncComponent, onMount, onUnmount, parseSlots, provide, inject, getCurrentInstance } from './core/component-core.js'

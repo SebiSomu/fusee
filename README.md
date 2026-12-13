@@ -46,6 +46,17 @@ Fusée is a custom, high-performance fine-grained reactive JavaScript framework 
 - `f-for` with `:key="row"` (the item itself as the key) passes each item as a plain value, with
   no per-row signal. It is the fastest form for lists of immutable items, where a changed row is
   a new object. Loops whose body calls `row()` keep the accessor form, so that code still works.
+- Added `selector(source)`: `isSelected(key)` is true when the key equals the source's value, and
+  each reader subscribes to its own key, so changing the selection re-runs only the old and the
+  new row instead of every row. Import it explicitly (it is not auto-imported: `selector` is a
+  common variable name).
+
+  ```js
+  import { signal, selector } from 'fusee-framework'
+  const selectedId = signal(null)
+  const isSelected = selector(selectedId)
+  // template: <tr f-for="row in rows" :key="row.id" :class="isSelected(row.id) ? 'active' : ''">
+  ```
 - Added `defineCompiledComponent()` for components with a compiled `render`: it leaves the
   runtime template compiler out of the bundle (a counter component: 11.9 KB → 6.4 KB gzip).
   JSX components use it automatically.

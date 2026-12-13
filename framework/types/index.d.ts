@@ -41,6 +41,7 @@ declare global {
     const emit: (eventName?: string, ...args: any[]) => void
     const signal: typeof import('./signal').signal
     const computed: typeof import('./signal').computed
+    const selector: typeof import('./signal').selector
     const effect: typeof import('./signal').effect
     const batch: typeof import('./signal').batch
     const untrack: typeof import('./signal').untrack
