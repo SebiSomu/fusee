@@ -2,9 +2,408 @@ import { getInFlightStore } from './async-context.js'
 import { _registerResourceCache, getHydratedEntries } from './hydration.js'
 import { resolveSignalInitial } from './signal-scope.js'
 
-let currentEffect = null
-let currentOwner = null
+// --- Reactive core ---------------------------------------------------------------
+
+const NOTIFIED = 1             // effect: queued; computed: change already pushed to its targets
+const OUTDATED = 2             // computed: a source may have changed since the last evaluation
+const RUNNING = 4              // evaluating now (recursion and cycle guard)
+const DISPOSED = 8
+const TRACKING = 16            // subscribed to its sources (effects always, computeds while they have targets)
+const HAS_ERROR = 32           // computed: last evaluation threw, so the next read evaluates again
+const OWNER = 64               // effect: owns nested effects and onCleanup callbacks (microEffect does not)
+const SELF_WRITE = 128         // effect: a source it already read changed during its own run
+const MAX_FLUSH_PASSES = 100   // An update loop that has not settled after this many flush passes is treated as recursion.
+
+let evalContext = null    // computed or effect recording signal reads
+let currentOwner = null   // effect collecting nested effects and onCleanup callbacks
 let onEffectCreated = null
+let batchDepth = 0
+let globalVersion = 0
+let queueHead = null
+let queueTail = null
+
+/** One dependency edge between a source (signal or computed) and a target (computed or effect). */
+class Link {
+    constructor(source, target) {
+        this._source = source
+        this._target = target
+        this._version = 0
+        this._prevSource = null
+        this._nextSource = null
+        this._prevTarget = null
+        this._nextTarget = null
+        this._rollback = null
+    }
+}
+
+/** Records a read of `source` by the evaluating target, reusing the link from its last run. */
+function addDependency(source) {
+    const target = evalContext
+    if (target === null) return null
+    let link = source._node
+    if (link === null || link._target !== target) {
+        link = new Link(source, target)
+        link._rollback = source._node
+        link._prevSource = target._sources
+        if (target._sources !== null) target._sources._nextSource = link
+        target._sources = link
+        source._node = link
+        if (target._flags & TRACKING) source._subscribe(link)
+        return link
+    }
+    if (link._version === -1) {
+        link._version = 0
+        if (link._nextSource !== null) {
+            link._nextSource._prevSource = link._prevSource
+            if (link._prevSource !== null) link._prevSource._nextSource = link._nextSource
+            link._prevSource = target._sources
+            link._nextSource = null
+            target._sources._nextSource = link
+            target._sources = link
+        }
+        return link
+    }
+    return null
+}
+
+/** Marks every source link of `target` as unread before it re-evaluates; leaves `_sources` at the tail. */
+function prepareSources(target) {
+    for (let link = target._sources; link !== null; link = link._nextSource) {
+        const rollback = link._source._node
+        if (rollback !== null) link._rollback = rollback
+        link._source._node = link
+        link._version = -1
+        if (link._nextSource === null) {
+            target._sources = link
+            break
+        }
+    }
+}
+
+/** Drops the links the last evaluation did not read and points `_sources` back at the head. */
+function cleanupSources(target) {
+    let link = target._sources
+    let head = null
+    while (link !== null) {
+        const prev = link._prevSource
+        if (link._version === -1) {
+            link._source._unsubscribe(link)
+            if (prev !== null) prev._nextSource = link._nextSource
+            if (link._nextSource !== null) link._nextSource._prevSource = prev
+        } else {
+            head = link
+        }
+        link._source._node = link._rollback
+        link._rollback = null
+        link = prev
+    }
+    target._sources = head
+}
+
+/** Removes every source link of a target that is not evaluating. */
+function unlinkSources(target) {
+    for (let link = target._sources; link !== null; link = link._nextSource) {
+        link._source._unsubscribe(link)
+    }
+    target._sources = null
+}
+
+/** Removes every target link of a source from both lists; targets re-subscribe when they next read it. */
+function detachTargets(source) {
+    let link = source._targets
+    source._targets = null
+    source._targetsTail = null
+    while (link !== null) {
+        const next = link._nextTarget
+        const target = link._target
+        const prev = link._prevSource
+        const nextSource = link._nextSource
+        link._prevTarget = null
+        link._nextTarget = null
+        if (prev !== null) prev._nextSource = nextSource
+        if (nextSource !== null) nextSource._prevSource = prev
+        if (target._sources === link) target._sources = (target._flags & RUNNING) ? prev : nextSource
+        if (source._node === link) source._node = link._rollback
+        link = next
+    }
+}
+
+/** True when a source of `target` changed since `target` last read it. Pulls stale computeds. */
+function needsToRecompute(target) {
+    for (let link = target._sources; link !== null; link = link._nextSource) {
+        const source = link._source
+        if (source._version !== link._version || !source._refresh() || source._version !== link._version) {
+            return true
+        }
+    }
+    return false
+}
+
+/** State behind a signal() accessor. */
+class SignalNode {
+    constructor(value) {
+        this._value = value
+        this._version = 0
+        this._node = null
+        this._targets = null
+        this._targetsTail = null
+    }
+
+    _refresh() { return true }
+
+    _subscribe(link) {
+        if (link._prevTarget !== null || this._targets === link) return
+        link._nextTarget = null
+        link._prevTarget = this._targetsTail
+        if (this._targetsTail !== null) this._targetsTail._nextTarget = link
+        else this._targets = link
+        this._targetsTail = link
+    }
+
+    _unsubscribe(link) {
+        const prev = link._prevTarget
+        const next = link._nextTarget
+        if (prev === null && this._targets !== link) return
+        if (prev !== null) prev._nextTarget = next
+        else this._targets = next
+        if (next !== null) next._prevTarget = prev
+        else this._targetsTail = prev
+        link._prevTarget = null
+        link._nextTarget = null
+    }
+
+    _read() {
+        const link = addDependency(this)
+        if (link !== null) link._version = this._version
+        return this._value
+    }
+
+    _write(value) {
+        if (Object.is(this._value, value)) return
+        this._value = value
+        this._version++
+        globalVersion++
+        if (this._targets === null) return
+        batchDepth++
+        try {
+            for (let link = this._targets; link !== null; link = link._nextTarget) {
+                link._target._notify(link)
+            }
+        } finally {
+            endBatch()
+        }
+    }
+}
+
+/** State behind a computed() accessor: lazy, cached, re-evaluated only when a source changed. */
+class ComputedNode extends SignalNode {
+    constructor(fn) {
+        super(undefined)
+        this._fn = fn
+        this._sources = null
+        this._globalVersion = globalVersion - 1
+        this._flags = OUTDATED
+    }
+
+    _subscribe(link) {
+        if (this._targets === null) {
+            this._flags |= OUTDATED | TRACKING
+            for (let l = this._sources; l !== null; l = l._nextSource) l._source._subscribe(l)
+        }
+        super._subscribe(link)
+    }
+
+    _unsubscribe(link) {
+        if (this._targets === null) return
+        super._unsubscribe(link)
+        if (this._targets === null) {
+            this._flags &= ~TRACKING
+            for (let l = this._sources; l !== null; l = l._nextSource) l._source._unsubscribe(l)
+        }
+    }
+
+    _notify() {
+        if (this._flags & NOTIFIED) return
+        this._flags |= OUTDATED | NOTIFIED
+        for (let link = this._targets; link !== null; link = link._nextTarget) {
+            link._target._notify(link)
+        }
+    }
+
+    /** Brings the cached value up to date. Returns false only when called during its own evaluation. */
+    _refresh() {
+        this._flags &= ~NOTIFIED
+        if (this._flags & RUNNING) return false
+        if ((this._flags & (OUTDATED | TRACKING)) === TRACKING) return true
+        this._flags &= ~OUTDATED
+        if (this._globalVersion === globalVersion) return true
+        this._globalVersion = globalVersion
+
+        this._flags |= RUNNING
+        const prevContext = evalContext
+        let prepared = false
+        let ok = false
+        try {
+            if (this._version > 0 && !(this._flags & HAS_ERROR) && !needsToRecompute(this)) {
+                ok = true
+                return true
+            }
+            prepareSources(this)
+            prepared = true
+            evalContext = this
+            const value = this._fn()
+            if (this._version === 0 || !Object.is(this._value, value)) {
+                this._value = value
+                this._version++
+            }
+            this._flags &= ~HAS_ERROR
+            ok = true
+        } finally {
+            evalContext = prevContext
+            if (prepared) cleanupSources(this)
+            this._flags &= ~RUNNING
+            if (!ok) {
+                this._flags |= OUTDATED | HAS_ERROR
+                this._globalVersion = globalVersion - 1
+            }
+        }
+        return true
+    }
+
+    _get() {
+        if (this._flags & RUNNING) {
+            console.warn('[framework] Circular dependency detected in computed()')
+            return this._value
+        }
+        if (this._flags & DISPOSED) {
+            if (this._flags & OUTDATED) {
+                this._flags &= ~OUTDATED
+                this._value = untrack(this._fn)
+            }
+            return this._value
+        }
+        const link = addDependency(this)
+        this._refresh()
+        if (link !== null) link._version = this._version
+        return this._value
+    }
+
+    _dispose() {
+        if (this._flags & DISPOSED) return
+        this._flags = (this._flags | DISPOSED | OUTDATED) & ~(TRACKING | NOTIFIED)
+        detachTargets(this)
+        unlinkSources(this)
+    }
+}
+
+/** State behind effect() and microEffect(). */
+class EffectNode {
+    constructor(fn, flags) {
+        this._fn = fn
+        this._sources = null
+        this._flags = flags | TRACKING
+        this._nextQueued = null
+        this._children = null
+        this._cleanups = null
+    }
+
+    _notify() {
+        if (this._flags & RUNNING) {
+            this._flags |= SELF_WRITE
+            return
+        }
+        if (this._flags & (NOTIFIED | DISPOSED)) return
+        this._flags |= NOTIFIED
+        if (queueTail === null) queueHead = this
+        else queueTail._nextQueued = this
+        queueTail = this
+    }
+
+    _run() {
+        const prevContext = evalContext
+        const prevOwner = currentOwner
+        this._flags = (this._flags | RUNNING) & ~SELF_WRITE
+        batchDepth++
+        prepareSources(this)
+        evalContext = this
+        if (this._flags & OWNER) currentOwner = this
+        try {
+            this._fn()
+        } finally {
+            evalContext = prevContext
+            currentOwner = prevOwner
+            cleanupSources(this)
+            this._flags &= ~RUNNING
+            if (this._flags & DISPOSED) {
+                unlinkSources(this)
+            } else if (this._flags & SELF_WRITE) {
+                this._flags &= ~SELF_WRITE
+                let changed = false
+                try { changed = needsToRecompute(this) } catch { changed = true }
+                if (changed) console.warn('[framework] Recursive effect detected')
+            }
+            endBatch()
+        }
+    }
+
+    _dispose() {
+        if (this._flags & DISPOSED) return
+        this._flags |= DISPOSED
+        if (!(this._flags & RUNNING)) unlinkSources(this)
+        if (this._children !== null) {
+            for (const child of this._children) child()
+            this._children.clear()
+        }
+        if (this._cleanups !== null) {
+            for (const fn of this._cleanups) fn()
+            this._cleanups.clear()
+        }
+    }
+}
+
+/** Ends one batch level; the outermost one runs queued effects in passes until none are left. */
+function endBatch() {
+    if (batchDepth > 1) {
+        batchDepth--
+        return
+    }
+    let error
+    let hasError = false
+    let passes = 0
+    while (queueHead !== null) {
+        if (++passes > MAX_FLUSH_PASSES) {
+            console.warn('[framework] Recursive effect detected: effects kept updating each other; stopping')
+            for (let eff = queueHead; eff !== null;) {
+                const next = eff._nextQueued
+                eff._nextQueued = null
+                eff._flags &= ~NOTIFIED
+                eff = next
+            }
+            queueHead = queueTail = null
+            break
+        }
+        let eff = queueHead
+        queueHead = queueTail = null
+        while (eff !== null) {
+            const next = eff._nextQueued
+            eff._nextQueued = null
+            eff._flags &= ~NOTIFIED
+            if (!(eff._flags & DISPOSED)) {
+                try {
+                    if (needsToRecompute(eff)) eff._run()
+                } catch (e) {
+                    if (!hasError) {
+                        hasError = true
+                        error = e
+                    }
+                }
+            }
+            eff = next
+        }
+    }
+    batchDepth--
+    if (hasError) throw error
+}
 
 /** Registers the hook used by components to track effect disposers. */
 export function setEffectHook(fn) { onEffectCreated = fn }
@@ -13,11 +412,8 @@ export function setEffectHook(fn) { onEffectCreated = fn }
 export function onCleanup(fn) {
     if (!currentOwner) return
     // Owners allocate their cleanup set on first use; most effects never register one.
-    (currentOwner.cleanups ??= new Set()).add(fn)
+    (currentOwner._cleanups ??= new Set()).add(fn)
 }
-
-let batchDepth = 0
-const pendingEffects = new Set()
 
 /** Groups signal writes so dependent effects run once after the outer batch ends. */
 export function batch(fn) {
@@ -25,14 +421,7 @@ export function batch(fn) {
     try {
         return fn()
     } finally {
-        batchDepth--
-        if (batchDepth === 0) {
-            while (pendingEffects.size > 0) {
-                const toRun = [...pendingEffects]
-                pendingEffects.clear()
-                for (const eff of toRun) eff()
-            }
-        }
+        endBatch()
     }
 }
 
@@ -66,58 +455,25 @@ export function scheduleAsyncJob(fn, opts = {}) {
     }
 }
 
-/** Runs an effect immediately or defers it until the active batch completes. */
-function scheduleEffect(effectFn) {
-    if (batchDepth > 0) {
-        pendingEffects.add(effectFn)
-    } else {
-        effectFn()
-    }
-}
-
-const SUBSCRIBERS = Symbol('fusee.subscribers')
+const NODE = Symbol('fusee.node')
 
 /** Shared by every signal (called as a method) so each signal doesn't allocate its own closure. */
 function clearSubscribers() {
-    this[SUBSCRIBERS]?.clear()
-}
-
-/** Schedules every subscriber of a signal, iterating a snapshot only when re-entry could matter. */
-function notifySubscribers(subscribers) {
-    if (subscribers.size === 0) return
-    if (subscribers.size === 1) {
-        // A single subscriber may delete and re-add itself while running; take it out first.
-        let only
-        for (const sub of subscribers) { only = sub; break }
-        scheduleEffect(only)
-        return
-    }
-    for (const sub of [...subscribers]) scheduleEffect(sub)
+    const node = this[NODE]
+    if (node) detachTargets(node)
 }
 
 /** Creates a readable/writable reactive accessor, including reactive array helpers. */
 export function signal(initialValue) {
-    let value = resolveSignalInitial(initialValue)
-    const subscribers = new Set()
+    const node = new SignalNode(resolveSignalInitial(initialValue))
 
-    function accessor() {
-        if (arguments.length === 0) {
-            if (currentEffect) {
-                subscribers.add(currentEffect)
-                currentEffect.deps.add(subscribers)
-            }
-            return value
-        } else {
-            const newValue = arguments[0]
-            if (!Object.is(value, newValue)) {
-                value = newValue
-                notifySubscribers(subscribers)
-            }
-        }
+    function accessor(value) {
+        if (arguments.length === 0) return node._read()
+        node._write(value)
     }
 
     accessor.isSignal = true
-    accessor[SUBSCRIBERS] = subscribers
+    accessor[NODE] = node
     accessor._clearSubscribers = clearSubscribers
 
     if (Array.isArray(initialValue)) {
@@ -130,188 +486,41 @@ export function signal(initialValue) {
 
 /** Creates an immediately-running tracked computation and returns its disposer. */
 export function effect(fn) {
-    let active = true
-    let running = false
+    const node = new EffectNode(fn, OWNER)
+    const dispose = () => node._dispose()
 
-    // children/cleanups are created on first use: leaf effects never nest or register cleanups.
-    const owner = {
-        children: null,
-        cleanups: null
-    }
+    if (onEffectCreated) onEffectCreated(dispose)
+    if (currentOwner) (currentOwner._children ??= new Set()).add(dispose)
 
-    const run = () => {
-        if (!active || running) {
-            if (running) console.warn('[framework] Recursive effect detected')
-            return
-        }
-
-        running = true
-
-        for (const dep of run.deps) dep.delete(run)
-        run.deps.clear()
-
-        const prevEffect = currentEffect
-        const prevOwner = currentOwner
-
-        currentEffect = run
-        currentOwner = owner
-
-        try { fn() }
-        finally {
-            currentEffect = prevEffect
-            currentOwner = prevOwner
-            running = false
-        }
-    }
-
-    run.deps = new Set()
-
-    const cleanup = () => {
-        if (!active) return
-        active = false
-
-        pendingEffects.delete(run)
-
-        for (const dep of run.deps) dep.delete(run)
-        run.deps.clear()
-
-        if (owner.children) {
-            for (const child of owner.children) child()
-            owner.children.clear()
-        }
-
-        if (owner.cleanups) {
-            for (const fn of owner.cleanups) fn()
-            owner.cleanups.clear()
-        }
-    }
-
-    if (onEffectCreated) onEffectCreated(cleanup)
-    if (currentOwner) {
-        (currentOwner.children ??= new Set()).add(cleanup)
-    }
-
-    run()
-    return cleanup
+    node._run()
+    return dispose
 }
 
 /**
  * Creates a tracked computation without component ownership or nested cleanup.
- * Used for leaf DOM bindings (text, attributes, class): no owner, one deps set.
+ * Used for leaf DOM bindings (text, attributes, class): effects and onCleanup calls inside it
+ * belong to the surrounding owner.
  */
 export function microEffect(fn) {
-    let active = true
-    let running = false
+    const node = new EffectNode(fn, 0)
+    const dispose = () => node._dispose()
 
-    const run = () => {
-        if (!active || running) {
-            if (running) console.warn('[framework] Recursive effect detected')
-            return
-        }
-        running = true
-        for (const dep of run.deps) dep.delete(run)
-        run.deps.clear()
-        const prev = currentEffect
-        currentEffect = run
-        try { fn() }
-        finally {
-            currentEffect = prev
-            running = false
-        }
-    }
+    if (onEffectCreated) onEffectCreated(dispose)
 
-    run.deps = new Set()
-
-    const cleanup = () => {
-        if (!active) return
-        active = false
-        pendingEffects.delete(run)
-        for (const dep of run.deps) dep.delete(run)
-        run.deps.clear()
-    }
-
-    if (onEffectCreated) onEffectCreated(cleanup)
-
-    run()
-    return cleanup
+    node._run()
+    return dispose
 }
 
 /** Creates a lazily recomputed, read-only signal derived from other signals. */
 export function computed(fn) {
-    let value
-    let dirty = true
-    let active = true
-    const subscribers = new Set()
-    const deps = new Set()
-
-    const computedNode = () => {
-    if (!active || dirty) return
-
-    if (subscribers.size > 0) {
-        if (!runRecompute()) return
-    } else {
-        dirty = true
-        for (const d of deps) d.delete(computedNode)
-        deps.clear()
-        return
-    }
-
-    for (const sub of [...subscribers]) scheduleEffect(sub)
-}
-
-    computedNode.deps = deps
-
-    let computing = false
-
-    function runRecompute() {
-        if (computing) {
-            console.warn('[framework] Circular dependency detected in computed()')
-            return false
-        }
-
-        computing = true
-        for (const d of deps) d.delete(computedNode)
-        deps.clear()
-
-        const prevEffect = currentEffect
-        currentEffect = active ? computedNode : null
-        try {
-            const newValue = fn()
-            const changed = !Object.is(newValue, value)
-            value = newValue
-            dirty = false
-            return changed
-        } finally {
-            currentEffect = prevEffect
-            computing = false
-        }
-    }
+    const node = new ComputedNode(fn)
 
     function accessor() {
-        if (arguments.length === 0) {
-            if (active && currentEffect) {
-                subscribers.add(currentEffect)
-                currentEffect.deps.add(subscribers)
-            }
-
-            if (dirty) {
-                runRecompute()
-            }
-
-            return value
-        }
+        if (arguments.length === 0) return node._get()
         console.warn('[framework] computed() is read-only')
     }
 
-    accessor.dispose = () => {
-        active = false
-        dirty = true
-        pendingEffects.delete(computedNode)
-        for (const d of deps) d.delete(computedNode)
-        deps.clear()
-        subscribers.clear()
-    }
-
+    accessor.dispose = () => node._dispose()
     accessor.isSignal = true
     accessor.readonly = true
     addReactiveArrayMethods(accessor)
@@ -321,12 +530,12 @@ export function computed(fn) {
 
 /** Evaluates a callback without recording signal reads as dependencies. */
 export function untrack(fn) {
-    const prevEffect = currentEffect
-    currentEffect = null
+    const prevContext = evalContext
+    evalContext = null
     try {
         return fn()
     } finally {
-        currentEffect = prevEffect
+        evalContext = prevContext
     }
 }
 
@@ -335,14 +544,14 @@ export function untrack(fn) {
  * and effects it creates are not disposed when the surrounding effect re-runs.
  */
 export function runDetached(fn) {
-    const prevEffect = currentEffect
+    const prevContext = evalContext
     const prevOwner = currentOwner
-    currentEffect = null
+    evalContext = null
     currentOwner = null
     try {
         return fn()
     } finally {
-        currentEffect = prevEffect
+        evalContext = prevContext
         currentOwner = prevOwner
     }
 }
