@@ -57,6 +57,14 @@ Fusée is a custom, high-performance fine-grained reactive JavaScript framework 
   const isSelected = selector(selectedId)
   // template: <tr f-for="row in rows" :key="row.id" :class="isSelected(row.id) ? 'active' : ''">
   ```
+- Fixed template expressions in compiled templates, SSR and string templates: names after `?`/`:`
+  in a ternary, names next to a written-out `_ctx.`, `{ on: flag, off }` class objects (they
+  rendered nothing), text inside strings and template literals, arrow function parameters
+  (`items.filter(x => x.done)`), and `true`/`Math.max(…)` read as component fields. Inline
+  handlers now run against the component: `@click="pick(row.id)"` and
+  `@click="count(count() + 1)"` used to throw, `@click="store.save"` is called with the event,
+  and `@click="(e) => pick(e)"` is used as the handler. In SSR, `row()` and `count()` no longer
+  throw, and in string templates `row.id` works when the component also has an `id`.
 - Added `defineCompiledComponent()` for components with a compiled `render`: it leaves the
   runtime template compiler out of the bundle (a counter component: 11.9 KB → 6.4 KB gzip).
   JSX components use it automatically.

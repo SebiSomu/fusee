@@ -3,6 +3,7 @@
 pub mod utils;
 pub mod errors;
 pub mod ast;
+pub mod expr;
 pub mod generator;
 pub mod ssr_generator;
 pub mod lexer;

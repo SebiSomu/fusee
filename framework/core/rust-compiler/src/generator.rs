@@ -1,6 +1,7 @@
 use crate::args;
 use crate::ast::*;
 use crate::errors::{CompileError, ErrorCode};
+use crate::expr;
 use once_cell::sync::Lazy;
 use std::collections::{HashMap, HashSet};
 
@@ -491,12 +492,20 @@ impl<'a> Generator<'a> {
         format!("{}: {{ handler: {}, modifiers: {} }}", key, handler_js, mods)
     }
 
-    fn gen_handler_expr(&self, expr: &str) -> String {
-        if is_simple_identifier(expr.trim()) {
-            format!("_ctx.{}", expr.trim())
-        } else {
-            format!("($event) => {{ {} }}", expr)
+    fn gen_handler_expr(&self, src: &str) -> String {
+        let t = src.trim();
+        if is_simple_identifier(t) && !self.is_local(t) && !expr::JS_GLOBALS.contains(t) {
+            return format!("_ctx.{}", t);
         }
+        // `() => pick(row.id)`: already a function.
+        if expr::is_function_expression(t) {
+            return self.rewrite_expr(t, &[]);
+        }
+        // `store.save`: called with the event, like a plain name.
+        if is_dotted_identifier_path(t) {
+            return format!("($event) => {{ {}($event) }}", self.rewrite_expr(t, &[]));
+        }
+        format!("($event) => {{ {} }}", self.rewrite_expr(t, &["$event"]))
     }
 
     fn gen_directive_entries(&mut self, dir: &DirectiveNode, entries: &mut Vec<String>, ) -> Result<(), CompileError> {
@@ -702,16 +711,14 @@ impl<'a> Generator<'a> {
     }
 
     fn wrap_expr(&mut self, expr: &str) -> String {
-        if expr.contains("_ctx.") {
-            return expr.to_string();
-        }
-        if is_dotted_identifier_path(expr.trim()) {
-            let id = expr.trim().to_string();
+        let trimmed = expr.trim();
+        if is_dotted_identifier_path(trimmed) {
+            let id = trimmed.to_string();
             let root_var = id.split('.').next().unwrap_or("");
             if self.is_item_accessor(root_var) {
                 return format!("{}(){}", root_var, &id[root_var.len()..]);
             }
-            if self.is_local(root_var) {
+            if self.is_local(root_var) || expr::JS_GLOBALS.contains(root_var) {
                 return id;
             }
             return format!(
@@ -719,82 +726,19 @@ impl<'a> Generator<'a> {
                 id, id, id, id
             );
         }
-        self.rewrite_expr(expr)
+        let out = self.rewrite_expr(expr, &[]);
+        // `{ on: flag }` after `() =>` would be a block: keep it an object.
+        if out.trim_start().starts_with('{') {
+            format!("({})", out)
+        } else {
+            out
+        }
     }
 
-    fn rewrite_expr(&self, expr: &str) -> String {
-        let chars: Vec<char> = expr.chars().collect();
-        let mut out = String::new();
-        let mut i = 0;
-        let mut skip_next_identifier = false;
-
-        while i < chars.len() {
-            let c = chars[i];
-            if c.is_ascii_alphabetic() || c == '_' || c == '$' {
-                let start = i;
-                let mut j = i;
-                while j < chars.len()
-                    && (chars[j].is_ascii_alphanumeric() || chars[j] == '_' || chars[j] == '$')
-                {
-                    j += 1;
-                }
-                let id: String = chars[start..j].iter().collect();
-
-                if skip_next_identifier {
-                    out.push_str(&id);
-                    skip_next_identifier = false;
-                    i = j;
-                    continue;
-                }
-
-                let preceded_by_dot_or_word = start > 0
-                    && (chars[start - 1] == '.'
-                    || chars[start - 1].is_ascii_alphanumeric()
-                    || chars[start - 1] == '_'
-                    || chars[start - 1] == '$');
-
-                let mut preceded_by_colon = false;
-                if start > 0 {
-                    let mut p = start - 1;
-                    while p > 0 && chars[p].is_whitespace() {
-                        p -= 1;
-                    }
-                    if chars[p] == ':' {
-                        preceded_by_colon = true;
-                    }
-                }
-
-                let mut k = j;
-                while k < chars.len() && chars[k].is_whitespace() {
-                    k += 1;
-                }
-                let followed_by_colon = k < chars.len() && chars[k] == ':';
-
-                if preceded_by_dot_or_word || preceded_by_colon || followed_by_colon {
-                    out.push_str(&id);
-                } else if GENERATOR_GLOBALS.contains(id.as_str()) {
-                    out.push_str(&id);
-                    if id == "as" || id == "satisfies" {
-                        skip_next_identifier = true;
-                    }
-                } else if self.is_local(&id) {
-                    out.push_str(&id);
-                    // A loop item already called as `row()` is left as written.
-                    if self.is_item_accessor(&id) && chars.get(k) != Some(&'(') {
-                        out.push_str("()");
-                    }
-                } else {
-                    out.push_str("_ctx.");
-                    out.push_str(&id);
-                }
-                i = j;
-            } else {
-                out.push(c);
-                i += 1;
-            }
-        }
-
-        out
+    fn rewrite_expr(&self, src: &str, extra: &[&str]) -> String {
+        let is_local = |id: &str| self.is_local(id);
+        let is_item = |id: &str| self.is_item_accessor(id);
+        expr::rewrite(src, &expr::Names { is_local: &is_local, is_item: &is_item, ssr: false, extra, globals: &[] })
     }
 }
 
@@ -1232,19 +1176,6 @@ fn is_dotted_identifier_path(s: &str) -> bool {
     }
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.')
 }
-
-static GENERATOR_GLOBALS: Lazy<HashSet<&'static str>> = Lazy::new(|| {
-    [
-        "true", "false", "null", "undefined", "NaN", "Infinity", "Array", "Object", "String",
-        "Number", "Boolean", "Date", "Math", "JSON", "Promise", "Map", "Set", "Symbol",
-        "parseInt", "parseFloat", "isNaN", "isFinite", "console", "typeof", "instanceof", "void",
-        "delete", "new", "return", "if", "else", "for", "while", "do", "switch", "case", "break",
-        "continue", "function", "class", "const", "let", "var", "import", "export", "default",
-        "this", "as", "satisfies",
-    ]
-        .into_iter()
-        .collect()
-});
 
 #[cfg(test)]
 mod loop_tests {

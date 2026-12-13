@@ -3,6 +3,17 @@ export const MUSTACHE_RE = /\{\{\s*(.+?)\s*\}\}/
 const SENSITIVE_ATTRS = ['href', 'src', 'srcset', 'formaction', 'xlink:href', 'data']
 const DANGEROUS_SCHEMES = /^(javascript|data|vbscript|file):/i
 
+// f-for item, key and index signals of string templates. Handlers keep component signals as
+// signals (`count(count() + 1)`) but read loop variables as values (`pick(row.id)`), like
+// compiled templates.
+const LOOP_VARS = new WeakSet()
+
+/** Marks an f-for variable signal; returns it. */
+export function loopVar(sig) {
+    LOOP_VARS.add(sig)
+    return sig
+}
+
 /** Evaluates a template expression against context values and safely unwraps signals. */
 export function evaluateExpression(expr, context, extraContext = {}, unwrapSignals = true) {
     const keys = []
@@ -28,26 +39,122 @@ export function evaluateExpression(expr, context, extraContext = {}, unwrapSigna
 
     try {
         const isMultiStatement = expr.includes(';') || expr.includes('console.')
-        let body
-        if (isMultiStatement) {
-            body = expr
-        } else {
-            const keysToUnwrap = unwrapSignals ? keys : []
-            const unwrapStatements = keysToUnwrap.map(id =>
-                `const __${id} = typeof ${id} === 'function' && ${id}.isSignal ? ${id}() : ${id};`
-            ).join('\n')
-            let wrappedExpr = expr
-            for (const id of keysToUnwrap) {
-                wrappedExpr = wrappedExpr.replace(new RegExp('\\b' + id + '\\b(?!\\(|\\.loading\\b|\\.error\\b|\\.isFetching\\b)', 'g'), '__' + id)
-            }
-            body = (unwrapStatements ? unwrapStatements + '\n' : '') + `return ${wrappedExpr}`
-        }
+        // Bindings read every signal as its value; handlers (unwrapSignals false) only loop
+        // variables. Multi-statement bindings are run as written.
+        const keysToUnwrap = unwrapSignals
+            ? (isMultiStatement ? [] : keys)
+            : keys.filter((_, i) => LOOP_VARS.has(values[i]))
+        const unwrapStatements = keysToUnwrap.map(id =>
+            `const __${id} = typeof ${id} === 'function' && ${id}.isSignal ? ${id}() : ${id};`
+        ).join('\n')
+        const wrappedExpr = keysToUnwrap.length ? renameUnwrapped(expr, new Set(keysToUnwrap)) : expr
+        const body = (unwrapStatements ? unwrapStatements + '\n' : '') + (isMultiStatement ? wrappedExpr : `return ${wrappedExpr}`)
         const fn = new Function(...keys, body)
         return fn(...values)
     } catch (e) {
         console.warn(`[framework] Error evaluating "${expr}":`, e)
         return ''
     }
+}
+
+const ID_START = /[A-Za-z_$À-￿]/
+const ID_CHAR = /[\w$À-￿]/
+// A name that is called, or reads a resource's state, keeps the signal itself.
+const KEEPS_SIGNAL = /^\s*(?:\(|\.(?:loading|error|isFetching)\b)/
+
+/**
+ * Renames the free uses of `names` in `expr` to `__name` (their unwrapped values). Text in
+ * strings, property names (`row.id`) and object keys are left alone, and `{ name }` becomes
+ * `{ name: __name }`.
+ */
+function renameUnwrapped(expr, names) {
+    const n = expr.length
+    const stack = []
+    let out = ''
+    let i = 0
+    let prev = ''
+
+    const template = () => {
+        out += '`'
+        i++
+        while (i < n) {
+            const c = expr[i]
+            if (c === '\\') {
+                out += expr.slice(i, i + 2)
+                i += 2
+            } else if (c === '`') {
+                out += c
+                i++
+                break
+            } else if (c === '$' && expr[i + 1] === '{') {
+                out += '${'
+                i += 2
+                prev = '{'
+                const saved = stack.splice(0)
+                code(true)
+                stack.push(...saved)
+            } else {
+                out += c
+                i++
+            }
+        }
+        prev = '`'
+    }
+
+    const code = (inTemplate) => {
+        while (i < n) {
+            const c = expr[i]
+            if (c === "'" || c === '"') {
+                let j = i + 1
+                while (j < n && expr[j] !== c) j += expr[j] === '\\' ? 2 : 1
+                out += expr.slice(i, j + 1)
+                i = j + 1
+                prev = c
+            } else if (c === '`') {
+                template()
+            } else if (/\s/.test(c)) {
+                out += c
+                i++
+            } else if (c >= '0' && c <= '9') {
+                let j = i
+                while (j < n && /[\w.$]/.test(expr[j])) j++
+                out += expr.slice(i, j)
+                i = j
+                prev = '0'
+            } else if (ID_START.test(c)) {
+                let j = i
+                while (j < n && ID_CHAR.test(expr[j])) j++
+                const id = expr.slice(i, j)
+                const rest = expr.slice(j)
+                const member = prev === '.' && expr.slice(i - 3, i) !== '...'
+                const keyPosition = stack[stack.length - 1] === 'object' && (prev === '{' || prev === ',')
+                if (member || !names.has(id) || KEEPS_SIGNAL.test(rest) || (keyPosition && /^\s*:/.test(rest))) {
+                    out += id
+                } else if (keyPosition && /^\s*[,}]/.test(rest)) {
+                    out += `${id}: __${id}`
+                } else {
+                    out += '__' + id
+                }
+                i = j
+                prev = 'x'
+            } else {
+                if (c === '}' && inTemplate && stack.length === 0) {
+                    out += c
+                    i++
+                    return
+                }
+                if (c === '(' || c === '[') stack.push(c)
+                else if (c === '{') stack.push(prev === ')' || prev === '>' || prev === ';' ? 'block' : 'object')
+                else if (c === ')' || c === ']' || c === '}') stack.pop()
+                out += c
+                i++
+                prev = c
+            }
+        }
+    }
+
+    code(false)
+    return out
 }
 
 /** Splits mustache text into static segments and dynamic expression parts. */

@@ -1,6 +1,6 @@
 use crate::ast::*;
+use crate::expr;
 use crate::errors::{CompileError, ErrorCode};
-use once_cell::sync::Lazy;
 use std::collections::{HashMap, HashSet};
 
 const DEFAULT_SSR_RUNTIME: &str = "fusee/runtime/ssr.js";
@@ -488,113 +488,26 @@ impl<'a> SSRGenerator<'a> {
         self.local_scopes.iter().any(|s| s.contains(id))
     }
 
-    fn wrap_expr(&mut self, expr: &str) -> String {
-        if expr.contains("_ctx.") {
-            return expr.to_string();
-        }
-        if is_dotted_identifier_path(expr.trim()) {
-            let id = expr.trim().to_string();
-            let root_var = id.split('.').next().unwrap_or("");
-            if self.is_local(root_var) {
-                return id;
+    fn wrap_expr(&mut self, src: &str) -> String {
+        let trimmed = src.trim();
+        if is_dotted_identifier_path(trimmed) {
+            let root_var = trimmed.split('.').next().unwrap_or("");
+            if self.is_local(root_var) || expr::JS_GLOBALS.contains(root_var) {
+                return trimmed.to_string();
             }
-            return format!("ssrVal(_ctx.{})", id);
+            return format!("ssrVal(_ctx.{})", trimmed);
         }
-        self.rewrite_expr(expr)
-    }
-
-    fn rewrite_expr(&self, expr: &str) -> String {
-        let chars: Vec<char> = expr.chars().collect();
-        let mut out = String::new();
-        let mut i = 0;
-        let mut skip_next_identifier = false;
-
-        while i < chars.len() {
-            let c = chars[i];
-
-            if c == '\'' || c == '"' || c == '`' {
-                let quote = c;
-                out.push(c);
-                i += 1;
-                while i < chars.len() {
-                    let cc = chars[i];
-                    if cc == '\\' && i + 1 < chars.len() {
-                        out.push(cc);
-                        out.push(chars[i + 1]);
-                        i += 2;
-                        continue;
-                    }
-                    out.push(cc);
-                    i += 1;
-                    if cc == quote {
-                        break;
-                    }
-                }
-                continue;
-            }
-
-            if c.is_ascii_alphabetic() || c == '_' || c == '$' {
-                let start = i;
-                let mut j = i;
-                while j < chars.len()
-                    && (chars[j].is_ascii_alphanumeric() || chars[j] == '_' || chars[j] == '$')
-                {
-                    j += 1;
-                }
-                let id: String = chars[start..j].iter().collect();
-
-                if skip_next_identifier {
-                    out.push_str(&id);
-                    skip_next_identifier = false;
-                    i = j;
-                    continue;
-                }
-
-                let preceded_by_dot_or_word = start > 0
-                    && (chars[start - 1] == '.'
-                        || chars[start - 1].is_ascii_alphanumeric()
-                        || chars[start - 1] == '_'
-                        || chars[start - 1] == '$');
-
-                let mut preceded_by_colon = false;
-                if start > 0 {
-                    let mut p = start - 1;
-                    while p > 0 && chars[p].is_whitespace() {
-                        p -= 1;
-                    }
-                    if chars[p] == ':' {
-                        preceded_by_colon = true;
-                    }
-                }
-
-                let mut k = j;
-                while k < chars.len() && chars[k].is_whitespace() {
-                    k += 1;
-                }
-                let followed_by_colon = k < chars.len() && chars[k] == ':';
-
-                if preceded_by_dot_or_word || preceded_by_colon || followed_by_colon {
-                    out.push_str(&id);
-                } else if SSR_GLOBALS.contains(id.as_str()) {
-                    out.push_str(&id);
-                    if id == "as" || id == "satisfies" {
-                        skip_next_identifier = true;
-                    }
-                } else if self.is_local(&id) {
-                    out.push_str(&id);
-                } else {
-                    out.push_str("ssrVal(_ctx.");
-                    out.push_str(&id);
-                    out.push_str(")");
-                }
-                i = j;
-            } else {
-                out.push(c);
-                i += 1;
-            }
+        let is_local = |id: &str| self.is_local(id);
+        let no_items = |_: &str| false;
+        let out = expr::rewrite(
+            src,
+            &expr::Names { is_local: &is_local, is_item: &no_items, ssr: true, extra: &[], globals: SSR_HELPERS },
+        );
+        if out.trim_start().starts_with('{') {
+            format!("({})", out)
+        } else {
+            out
         }
-
-        out
     }
 }
 
@@ -671,27 +584,8 @@ fn is_dotted_identifier_path(s: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.')
 }
 
-static SSR_GLOBALS: Lazy<HashSet<&'static str>> = Lazy::new(|| {
-    [
-        // literals / special values
-        "true", "false", "null", "undefined", "NaN", "Infinity",
-        // keywords
-        "typeof", "instanceof", "in", "of", "new", "delete", "void",
-        "return", "if", "else", "for", "while", "do", "switch", "case",
-        "break", "continue", "throw", "try", "catch", "finally",
-        "class", "function", "var", "let", "const", "import", "export",
-        "async", "await", "yield", "static", "super", "this",
-        // runtime helpers (already in scope via imports)
-        "escapeHtml", "escapeAttr", "renderClass", "renderStyle",
-        "ssrEnumerate", "renderComponentSSR", "ssrVal",
-        // common browser / Node globals
-        "console", "Math", "JSON", "Object", "Array", "String", "Number",
-        "Boolean", "Date", "RegExp", "Error", "Promise", "Map", "Set",
-        "Symbol", "WeakMap", "WeakSet", "globalThis", "window", "document",
-        "parseInt", "parseFloat", "isNaN", "isFinite",
-        "encodeURI", "decodeURI", "encodeURIComponent", "decodeURIComponent",
-        "as", "satisfies",
-    ]
-    .into_iter()
-    .collect()
-});
+/// Runtime helpers imported by the SSR module, never read from the component.
+const SSR_HELPERS: &[&str] = &[
+    "escapeHtml", "escapeAttr", "renderClass", "renderStyle",
+    "ssrEnumerate", "renderComponentSSR", "ssrVal",
+];

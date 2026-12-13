@@ -1,5 +1,5 @@
 import { signal, effect, batch } from './signal.js'
-import { evaluateExpression } from './evaluator.js'
+import { evaluateExpression, loopVar } from './evaluator.js'
 import { compileNode } from './compiler.js'
 import { reconcileArrays } from './reconcile.js'
 import { registerDelegatedEvent, createEventHandler, isDelegatedEvent, needsHandlerState } from './event-delegation.js'
@@ -206,9 +206,9 @@ export function processFor(el, context, components, effects) {
             (obj) => obj.key,
             (newItem, index) => {
                 const itemContext = Object.create(context)
-                itemContext[itemName] = signal(newItem.item.value)
-                if (keyName) itemContext[keyName] = signal(newItem.item.hasOwnProperty('key') ? newItem.item.key : newItem.item.rawIndex)
-                if (indexName) itemContext[indexName] = signal(index)
+                itemContext[itemName] = loopVar(signal(newItem.item.value))
+                if (keyName) itemContext[keyName] = loopVar(signal(newItem.item.hasOwnProperty('key') ? newItem.item.key : newItem.item.rawIndex))
+                if (indexName) itemContext[indexName] = loopVar(signal(index))
 
                 const clone = templateNode.cloneNode(true)
                 const childEffects = []
