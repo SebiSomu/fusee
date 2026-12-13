@@ -9,8 +9,6 @@ const DEFAULT_RUNTIME: &str = "fusee/runtime/h.js";
 pub struct GenerateOptions {
     pub source: String,
     pub runtime_path: Option<String>,
-    /// Build static element subtrees by cloning a parsed `<template>` (default) instead of
-    /// one h() call per element. `false` keeps the h() output, for debugging and comparison.
     pub templates: bool,
 }
 
@@ -61,6 +59,9 @@ struct Generator<'a> {
     template_decls: Vec<String>,
     /// > 0 while generating inside SVG/MathML: those subtrees always use h().
     no_template_depth: usize,
+    /// Per enclosing f-for (parallel to `local_scopes`): its key expression compiled, and the
+    /// loop's own variable names. A binding that compiles to exactly that key is read once.
+    loop_keys: Vec<Option<(String, Vec<String>)>>,
 }
 
 impl<'a> Generator<'a> {
@@ -76,6 +77,7 @@ impl<'a> Generator<'a> {
             templates_enabled: true,
             template_decls: Vec::new(),
             no_template_depth: 0,
+            loop_keys: Vec::new(),
         }
     }
 
@@ -189,6 +191,8 @@ impl<'a> Generator<'a> {
         let expr = &node.expression.content;
         if node.expression.is_static {
             format!("hText(String({}))", expr)
+        } else if let Some(key_js) = self.loop_key_read(expr) {
+            format!("hText(String({}))", key_js)
         } else {
             format!("hText(() => String({}))", self.wrap_expr(expr))
         }
@@ -292,6 +296,9 @@ impl<'a> Generator<'a> {
         ancestors.pop();
 
         for prop in &node.props {
+            if is_key_prop(prop) {
+                continue;
+            }
             match prop {
                 Prop::Attribute(a) if !bind_all => {
                     static_attrs.push(' ');
@@ -303,6 +310,10 @@ impl<'a> Generator<'a> {
                     }
                 }
                 Prop::Attribute(a) => pending.push(self.gen_attr_entry(a)),
+                Prop::Binding(b) if !bind_all && !b.name.starts_with("f-") && self.loop_key_read(&b.expression.content).is_some() => {
+                    // Reads exactly the loop key: applied once, no effect.
+                    pending.push(self.gen_binding_entry(b));
+                }
                 Prop::Binding(b) if !bind_all && !b.name.starts_with("f-") => {
                     flush(&mut pending, &mut ops);
                     let key = if b.is_prop { format!("prop:{}", b.name) } else { b.name.clone() };
@@ -361,6 +372,8 @@ impl<'a> Generator<'a> {
                 self.imports.add("_text");
                 let value = if i.expression.is_static {
                     format!("String({})", i.expression.content)
+                } else if let Some(key_js) = self.loop_key_read(&i.expression.content) {
+                    format!("String({})", key_js)
                 } else {
                     format!("() => String({})", self.wrap_expr(&i.expression.content))
                 };
@@ -436,6 +449,9 @@ impl<'a> Generator<'a> {
         }
         let mut entries = Vec::new();
         for prop in props {
+            if is_key_prop(prop) {
+                continue;
+            }
             match prop {
                 Prop::Attribute(a) => entries.push(self.gen_attr_entry(a)),
                 Prop::Binding(b) => entries.push(self.gen_binding_entry(b)),
@@ -455,6 +471,11 @@ impl<'a> Generator<'a> {
     }
 
     fn gen_binding_entry(&mut self, prop: &BindingNode) -> String {
+        if let Some(key_js) = self.loop_key_read(&prop.expression.content) {
+            // Same row, same key: a plain value, applied once.
+            let name = if prop.is_prop { format!("prop:{}", prop.name) } else { prop.name.clone() };
+            return format!("{}: {}", json_string(&name), key_js);
+        }
         let expr = self.wrap_expr(&prop.expression.content);
         if prop.is_prop {
             format!("{}: () => {}", json_string(&format!("prop:{}", prop.name)), expr)
@@ -581,14 +602,6 @@ impl<'a> Generator<'a> {
         let index = for_arg.index.clone();
         let source_js = self.wrap_expr(&for_arg.source);
 
-        let mut scope = HashSet::new();
-        scope.insert(item.clone());
-        if let Some(idx) = &index {
-            scope.insert(idx.clone());
-        }
-        self.local_scopes.push(scope);
-        self.item_scopes.push(HashSet::from([item.clone()]));
-
         let props = node.props().cloned().unwrap_or_default();
         let inner_props: Vec<Prop> = props
             .into_iter()
@@ -602,22 +615,75 @@ impl<'a> Generator<'a> {
             .map(|b| b.expression.content.clone())
             .unwrap_or_else(|| "undefined".to_string());
 
+        let plain_items = key_expr.trim() == item && !calls_name(self.node_source(node), &item);
+
+        let mut scope = HashSet::new();
+        scope.insert(item.clone());
+        if let Some(idx) = &index {
+            scope.insert(idx.clone());
+        }
+        self.local_scopes.push(scope);
+        self.item_scopes.push(if plain_items { HashSet::new() } else { HashSet::from([item.clone()]) });
+
+        let mut loop_names = vec![item.clone()];
+        if let Some(idx) = &index {
+            loop_names.push(idx.clone());
+        }
+        let key_js_for_reads = key_binding.map(|b| self.wrap_expr(&b.expression.content));
+        self.loop_keys.push(key_js_for_reads.map(|js| (js, loop_names)));
+
         let inner_node = with_props(node.clone(), inner_props);
         let item_param = match &index {
             Some(idx) => format!("{}, {}", item, idx),
             None => item.clone(),
         };
         let item_param_str = format!("({})", item_param);
-        let inner_js = self.gen_node(&inner_node, false)?;
+        let inner_js = self.gen_node(&inner_node, false);
         let key_js = self.wrap_expr(&key_expr);
 
         self.local_scopes.pop();
         self.item_scopes.pop();
+        self.loop_keys.pop();
+        let inner_js = inner_js?;
 
         Ok(format!(
-            "hFor(\n        () => {},\n        {} => {},\n        {} => {}\n    )",
-            source_js, item_param_str, inner_js, item_param_str, key_js
+            "hFor(\n        () => {},\n        {} => {},\n        {} => {}{}\n    )",
+            source_js,
+            item_param_str,
+            inner_js,
+            item_param_str,
+            key_js,
+            if plain_items { ",\n        true" } else { "" }
         ))
+    }
+
+    /// Source text of a node, for checks on what the user wrote.
+    fn node_source(&self, node: &Node) -> &str {
+        let loc = node.loc();
+        self.source.get(loc.start.offset..loc.end.offset).unwrap_or("")
+    }
+
+    /// When `expr` compiles to exactly the key of an enclosing f-for, returns that compiled
+    /// key: within one row the key never changes, so the value can be read once. A key whose
+    /// loop variables are shadowed by an inner loop is skipped.
+    fn loop_key_read(&mut self, expr: &str) -> Option<String> {
+        if self.loop_keys.iter().all(|k| k.is_none()) {
+            return None;
+        }
+        let compiled = self.wrap_expr(expr);
+        for (depth, entry) in self.loop_keys.iter().enumerate() {
+            let Some((key_js, names)) = entry else { continue };
+            if *key_js != compiled {
+                continue;
+            }
+            let shadowed = self.local_scopes[depth + 1..]
+                .iter()
+                .any(|inner| names.iter().any(|n| inner.contains(n)));
+            if !shadowed {
+                return Some(compiled);
+            }
+        }
+        None
     }
 
     fn is_local(&self, id: &str) -> bool {
@@ -921,6 +987,41 @@ static LIST_BOUNDARIES: Lazy<HashSet<&'static str>> = Lazy::new(|| {
     .collect()
 });
 
+/// `key` on an element only identifies f-for rows; it is never rendered (as in Vue).
+fn is_key_prop(prop: &Prop) -> bool {
+    match prop {
+        Prop::Attribute(a) => a.name == "key",
+        Prop::Binding(b) => b.name == "key" && !b.is_prop,
+        _ => false,
+    }
+}
+
+/// Whether `source` calls `name(...)` anywhere (a loop body using the accessor form).
+fn calls_name(source: &str, name: &str) -> bool {
+    let bytes = source.as_bytes();
+    let mut from = 0;
+    while let Some(pos) = source[from..].find(name) {
+        let start = from + pos;
+        let end = start + name.len();
+        let before_ok = start == 0 || {
+            let c = bytes[start - 1] as char;
+            !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.')
+        };
+        let rest = source[end..].trim_start();
+        if before_ok && rest.starts_with('(') {
+            let after_ok = end >= bytes.len() || {
+                let c = bytes[end] as char;
+                !(c.is_ascii_alphanumeric() || c == '_' || c == '$')
+            };
+            if after_ok {
+                return true;
+            }
+        }
+        from = end;
+    }
+    false
+}
+
 fn has_once(node: &ElementNode) -> bool {
     node.props.iter().any(|p| matches!(p, Prop::Directive(d) if d.name == "once"))
 }
@@ -938,6 +1039,9 @@ fn is_custom_element(node: &ElementNode) -> bool {
 fn has_name_overlap(props: &[Prop]) -> bool {
     let mut seen = HashSet::new();
     for p in props {
+        if is_key_prop(p) {
+            continue;
+        }
         let name = match p {
             Prop::Attribute(a) => a.name.to_ascii_lowercase(),
             Prop::Binding(b) => b.name.to_ascii_lowercase(),
@@ -1141,3 +1245,79 @@ static GENERATOR_GLOBALS: Lazy<HashSet<&'static str>> = Lazy::new(|| {
         .into_iter()
         .collect()
 });
+
+#[cfg(test)]
+mod loop_tests {
+    use crate::main_compiler::{compile, CompileOptions, CompileTarget};
+
+    fn client(src: &str, templates: bool) -> String {
+        compile(src, CompileOptions { templates, ..Default::default() }).expect("compile").code
+    }
+
+    fn ssr(src: &str) -> String {
+        compile(src, CompileOptions { target: CompileTarget::SSR, ..Default::default() })
+            .expect("compile")
+            .code
+    }
+
+    const ROW: &str = r#"<table><tbody><tr f-for="row in rows" :key="row.id"><td>{{ row.id }}</td><td>{{ row.label }}</td></tr></tbody></table>"#;
+
+    #[test]
+    fn key_is_never_rendered() {
+        for templates in [true, false] {
+            let code = client(ROW, templates);
+            assert!(!code.contains(r#""key""#), "templates={templates}: {code}");
+        }
+        assert!(!ssr(ROW).contains(" key"), "{}", ssr(ROW));
+        let static_key = client(r#"<div key="x" id="y"></div>"#, true);
+        assert!(!static_key.contains("key="), "{static_key}");
+    }
+
+    #[test]
+    fn key_on_a_component_is_still_a_prop() {
+        let code = compile(
+            r#"<div><MyComp f-for="row in rows" :key="row.id" /></div>"#,
+            CompileOptions { components: ["MyComp".to_string()].into_iter().collect(), ..Default::default() },
+        )
+        .unwrap()
+        .code;
+        assert!(code.contains(r#""key": () =>"#), "{code}");
+    }
+
+    #[test]
+    fn a_binding_reading_the_key_is_read_once() {
+        let code = client(ROW, true);
+        assert!(code.contains("_text(_$n2, String(row().id), _$fx)"), "{code}");
+        assert!(code.contains("() => String(row().label)"), "{code}");
+        let h = client(ROW, false);
+        assert!(h.contains("hText(String(row().id))"), "{h}");
+        // row().id written out matches row.id
+        let explicit = client(r#"<ul><li f-for="row in rows" :key="row().id" :title="row.id">{{ row().id }}</li></ul>"#, true);
+        assert!(explicit.contains(r#"_bind(_$r, { "title": row().id }, _$fx)"#), "{explicit}");
+        assert!(explicit.contains("String(row().id), _$fx)"), "{explicit}");
+    }
+
+    #[test]
+    fn an_inner_loop_that_shadows_the_item_disables_the_outer_key() {
+        let code = client(
+            r#"<div><ul f-for="row in rows" :key="row.id"><li f-for="row in row.children">{{ row.id }}</li></ul></div>"#,
+            true,
+        );
+        assert!(code.contains("() => String(row().id)"), "{code}");
+    }
+
+    #[test]
+    fn identity_key_passes_plain_items() {
+        let code = client(r#"<ul><li f-for="tag in tags" :key="tag">{{ tag.name }}</li></ul>"#, true);
+        assert!(code.contains("String(tag.name)"), "{code}");
+        assert!(code.contains("(tag) => tag,\n        true"), "{code}");
+        assert!(!code.contains("tag()"), "{code}");
+    }
+
+    #[test]
+    fn identity_key_with_explicit_calls_keeps_the_accessor() {
+        let code = client(r#"<ul><li f-for="tag in tags" :key="tag">{{ tag().name }}</li></ul>"#, true);
+        assert!(code.contains("tag().name"), "{code}");
+        assert!(!code.contains(",\n        true"), "{code}");
+    }
+}

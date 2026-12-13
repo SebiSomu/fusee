@@ -185,6 +185,58 @@ func TestRenderFor(t *testing.T) {
 	}
 }
 
+// TestRenderForKeyNotRendered checks that an element's `key` (bound or static) identifies
+// f-for rows only: it appears in the row anchors, never as an attribute.
+func TestRenderForKeyNotRendered(t *testing.T) {
+	root := buildRoot([]*rustast.Node{
+		{
+			Type: rustast.NodeElement,
+			Element: &rustast.ElementNode{
+				Tag: "li",
+				Props: []*rustast.Prop{
+					{
+						Type: rustast.PropDirective,
+						Directive: &rustast.DirectiveNode{
+							Name: "for",
+							Arg:  &rustast.ForArg{Item: "item", Source: "items"},
+						},
+					},
+					{
+						Type:    rustast.PropBinding,
+						Binding: &rustast.BindingNode{Name: "key", Expression: rustast.Expression{Content: "item"}},
+					},
+					{
+						Type:    rustast.PropBinding,
+						Binding: &rustast.BindingNode{Name: "title", Expression: rustast.Expression{Content: "item"}},
+					},
+				},
+				Children: []*rustast.Node{textNode("x")},
+			},
+		},
+		{
+			Type: rustast.NodeElement,
+			Element: &rustast.ElementNode{
+				Tag:   "p",
+				Props: []*rustast.Prop{{Type: rustast.PropAttribute, Attribute: &rustast.AttributeNode{Name: "key", Value: strPtr("static")}}},
+			},
+		},
+	})
+	got, err := engine.Render(root, evalexpr.Scope{"items": []any{"a", "b"}})
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	if strings.Contains(got, " key=") {
+		t.Errorf("key rendered as an attribute: %q", got)
+	}
+	for _, want := range []string{`title="a"`, `title="b"`, "<!--f-for-item:", ":a-->", ":b-->", "<p>"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("expected %q in output, got %q", want, got)
+		}
+	}
+}
+
+func strPtr(s string) *string { return &s }
+
 // TestRenderFromJSON tests ParseAST→Render with a JSON AST matching what fusee-ast produces.
 func TestRenderFromJSON(t *testing.T) {
 	astJSON := `{

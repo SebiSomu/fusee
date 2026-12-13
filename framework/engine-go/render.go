@@ -271,6 +271,9 @@ func (r *Renderer) renderElement(n *rustast.ElementNode, scope evalexpr.Scope, s
 
 func (r *Renderer) renderAttrs(props []*rustast.Prop, scope evalexpr.Scope, sb *strings.Builder, isCustomElement bool) error {
 	for _, p := range props {
+		if isKeyProp(p) {
+			continue
+		}
 		switch p.Type {
 		case rustast.PropAttribute:
 			renderStaticAttr(p.Attribute, sb)
@@ -285,6 +288,18 @@ func (r *Renderer) renderAttrs(props []*rustast.Prop, scope evalexpr.Scope, sb *
 		}
 	}
 	return nil
+}
+
+// isKeyProp reports whether p is an element's `key`, which only identifies f-for rows and is
+// never rendered (as in the client and JS SSR output). Anchor ids are not affected.
+func isKeyProp(p *rustast.Prop) bool {
+	switch p.Type {
+	case rustast.PropAttribute:
+		return p.Attribute.Name == "key"
+	case rustast.PropBinding:
+		return p.Binding.Name == "key" && !p.Binding.IsProp
+	}
+	return false
 }
 
 func renderStaticAttr(a *rustast.AttributeNode, sb *strings.Builder) {

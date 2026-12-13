@@ -183,8 +183,14 @@ export function hIf(branches) {
     }
 }
 
-/** Creates a keyed reactive list anchored by a comment node. */
-export function hFor(sourceGetter, renderItem, keyFn) {
+/**
+ * Creates a keyed reactive list anchored by a comment node.
+ * By default each row gets its item through a signal, so a row whose key stays the same
+ * picks up a new item object. With `plainItems` (the compiler passes it for `:key="item"`,
+ * where the key is the item itself) a row only ever shows one item: it gets the item as a
+ * plain value and no signal is created.
+ */
+export function hFor(sourceGetter, renderItem, keyFn, plainItems = false) {
     const anchor  = document.createComment('f-for')
     const effects = []
 
@@ -204,8 +210,13 @@ export function hFor(sourceGetter, renderItem, keyFn) {
 
         const newKeys = new Array(list.length)
         for (let i = 0; i < list.length; i++) {
-            _keyEvalCurrent = list[i]
-            const key = keyFn(keyEvaluatorGetter, i)
+            let key
+            if (plainItems) {
+                key = keyFn(list[i], i)
+            } else {
+                _keyEvalCurrent = list[i]
+                key = keyFn(keyEvaluatorGetter, i)
+            }
             // Loops without :key compile to a key of undefined; key them by position, as SSR does.
             newKeys[i] = key === undefined ? i : key
         }
@@ -271,10 +282,13 @@ export function hFor(sourceGetter, renderItem, keyFn) {
             if (exists) {
                 _setItem(exists, item)
                 newMap.set(key, exists)
-            } else {
-                const itemSignal = signal(item)
+            } else if (plainItems) {
                 // Detached: otherwise every row's effects are registered as children of this
                 // list effect and stay reachable after the row is removed.
+                const fnode = runDetached(() => renderItem(item, i))
+                newMap.set(key, { fnode, key, itemSignal: null })
+            } else {
+                const itemSignal = signal(item)
                 const fnode = runDetached(() => renderItem(itemSignal, i))
                 newMap.set(key, { fnode, key, itemSignal })
             }
@@ -357,6 +371,8 @@ function _clearRows(parent, keyedMap) {
 
 /** Updates a keyed row's item signal without subscribing the list effect to it. */
 function _setItem(entry, item) {
+    // Plain rows are keyed by the item itself: same key, same item, nothing to update.
+    if (entry.itemSignal === null) return
     if (untrack(entry.itemSignal) !== item) entry.itemSignal(item)
 }
 
@@ -484,6 +500,8 @@ export function createComponent(name, ComponentFn, rawProps = {}, rawSlots = {})
 
 function _applyProps(el, props, effects) {
     for (const key in props) {
+        // `key` only identifies list rows (f-for, JSX <For>); it is never rendered.
+        if (key === 'key') continue
         const value = props[key]
         if (key.startsWith('@')) {
             const eventName = key.slice(1)
@@ -555,6 +573,7 @@ function _applyProps(el, props, effects) {
 
 function _applyStaticProps(el, props) {
     for (const key in props) {
+        if (key === 'key') continue
         const value = props[key]
         if (key.startsWith('@') || key.startsWith('f-')) 
             continue

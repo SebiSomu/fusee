@@ -280,6 +280,9 @@ function processMustaches(node, context, effects) {
 
 function processBindingAttrs(el, context, effects) {
     if (el.nodeType !== 1) return
+    // `key` only identifies f-for rows; it is never rendered (as in compiled templates).
+    if (el.hasAttribute('key')) el.removeAttribute('key')
+    if (el.hasAttribute('data-bind-key')) el.removeAttribute('data-bind-key')
     for (const attr of [...el.attributes]) {
         if (attr.name.startsWith('data-bind-') && !attr.name.startsWith('data-bind-prop-')) {
             const realAttr = attr.name.slice(10)

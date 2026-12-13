@@ -230,6 +230,15 @@ impl<'a> SSRGenerator<'a> {
 
     fn emit_attrs(&mut self, props: &[Prop], out: &mut Vec<String>, var_name: &str, is_custom_element: bool) -> Result<(), CompileError> {
         for prop in props {
+            // `key` only identifies f-for rows; it is never rendered (anchor ids are unchanged).
+            let is_key = match prop {
+                Prop::Attribute(a) => a.name == "key",
+                Prop::Binding(b) => b.name == "key" && !b.is_prop,
+                _ => false,
+            };
+            if is_key {
+                continue;
+            }
             match prop {
                 Prop::Attribute(a) => self.emit_static_attr(a, out, var_name),
                 Prop::Binding(b) => self.emit_binding_attr(b, out, var_name, is_custom_element)?,
