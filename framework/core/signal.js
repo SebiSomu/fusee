@@ -350,14 +350,31 @@ class EffectNode {
         if (this._flags & DISPOSED) return
         this._flags |= DISPOSED
         if (!(this._flags & RUNNING)) unlinkSources(this)
-        if (this._children !== null) {
-            for (const child of this._children) child()
-            this._children.clear()
-        }
-        if (this._cleanups !== null) {
-            for (const fn of this._cleanups) fn()
-            this._cleanups.clear()
-        }
+        disposeOwned(this)
+    }
+}
+
+/** Disposes the effects created under an owner, then runs its onCleanup callbacks. */
+function disposeOwned(owner) {
+    if (owner._children !== null) {
+        for (const child of owner._children) child()
+        owner._children.clear()
+    }
+    if (owner._cleanups !== null) {
+        for (const fn of owner._cleanups) fn()
+        owner._cleanups.clear()
+    }
+}
+
+/**
+ * An owner with no computation of its own: an f-for row or an f-if branch. Effects and
+ * onCleanup callbacks created while it renders belong to it, and go when it is disposed.
+ */
+class RootOwner {
+    constructor() {
+        this._flags = OWNER
+        this._children = null
+        this._cleanups = null
     }
 }
 
@@ -537,6 +554,39 @@ export function untrack(fn) {
     } finally {
         evalContext = prevContext
     }
+}
+
+/** The owner effects and onCleanup callbacks currently register with (null outside one). */
+export function getOwner() {
+    return currentOwner
+}
+
+/**
+ * Framework internal (h.js): renders `fn` untracked, under a new root owner, so the effects
+ * and onCleanup callbacks it creates belong to that owner rather than to whatever surrounds it.
+ * Sets `holder.root` to the owner, or to null when nothing registered with it (most rows),
+ * so the common case keeps nothing extra. Dispose it with disposeRoot().
+ */
+export function renderInRoot(fn, holder) {
+    const root = new RootOwner()
+    const prevContext = evalContext
+    const prevOwner = currentOwner
+    evalContext = null
+    currentOwner = root
+    try {
+        return fn()
+    } finally {
+        evalContext = prevContext
+        currentOwner = prevOwner
+        holder.root = root._children === null && root._cleanups === null ? null : root
+    }
+}
+
+/** Framework internal: disposes a root owner made by renderInRoot() (null is ignored). */
+export function disposeRoot(root) {
+    if (root === null || root === undefined || root._flags & DISPOSED) return
+    root._flags |= DISPOSED
+    disposeOwned(root)
 }
 
 /**

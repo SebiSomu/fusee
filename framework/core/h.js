@@ -1,4 +1,4 @@
-import { effect, batch, signal, microEffect, untrack, runDetached } from '../core/signal.js'
+import { effect, batch, signal, microEffect, untrack, renderInRoot, disposeRoot } from '../core/signal.js'
 import { createEventHandler, registerDelegatedEvent, isDelegatedEvent } from '../core/event-delegation.js'
 import { resolveElementProperty } from '../core/element-props.js'
 import { reconcileKeyed } from '../core/reconcile.js'
@@ -36,15 +36,9 @@ export function h(tag, props = {}, children = [], isStatic = false) {
         _applyStaticProps(el, props)
     }
 
-    const childNodes = _mountChildren(el, children, effects)
+    _mountChildren(el, children, effects)
 
-    return {
-        node: el,
-        effects,
-        props,
-        children: childNodes,
-        _tag: tag,
-    }
+    return { node: el, effects }
 }
 
 /** Creates a text node that optionally updates from a reactive getter. */
@@ -137,6 +131,8 @@ export function hIf(branches) {
 
     let currentNodes  = []
     let currentBranch = -1
+    // The branch's own owner: effects and onCleanup callbacks created while it renders.
+    const branch = { root: null }
     const mounted = _createMountTracker()
 
     const cleanup = effect(() => {
@@ -153,14 +149,17 @@ export function hIf(branches) {
         if (matchIdx === currentBranch) return
 
         _unmountNodes(currentNodes)
+        disposeRoot(branch.root)
+        branch.root = null
         currentNodes  = []
         currentBranch = matchIdx
 
         if (matchIdx === -1) return
 
         const [, getChildren] = branches[matchIdx]
-        // Detached: branch effects belong to the branch, which is unmounted explicitly below.
-        const children = runDetached(getChildren)
+        // In its own owner: branch effects (and those of components in it) belong to the
+        // branch, not to this effect or the surrounding component, and go when it is switched.
+        const children = renderInRoot(getChildren, branch)
 
         for (const fnode of children) {
             if (!fnode?.node) continue
@@ -172,6 +171,8 @@ export function hIf(branches) {
     effects.push(() => {
         cleanup()
         _unmountNodes(currentNodes)
+        disposeRoot(branch.root)
+        branch.root = null
         currentNodes = []
     })
 
@@ -206,17 +207,25 @@ export function hFor(sourceGetter, renderItem, keyFn, plainItems = false) {
     // Row operations for the shared keyed reconciler (reconcile.js).
     const rowOps = {
         create(item, i) {
+            // Each row renders in its own owner, so its effects and onCleanup callbacks belong
+            // to the row (not to this list effect or the surrounding component) and go with it.
+            // `root` stays null when nothing registered with it, as for most rows.
+            const entry = { fnode: null, root: null, itemSignal: null, item }
             if (plainItems) {
-                // Detached: otherwise every row's effects are registered as children of this
-                // list effect and stay reachable after the row is removed.
-                return { fnode: runDetached(() => renderItem(item, i)), itemSignal: null, item }
+                entry.fnode = renderInRoot(() => renderItem(item, i), entry)
+            } else {
+                const itemSignal = signal(item)
+                entry.itemSignal = itemSignal
+                entry.fnode = renderInRoot(() => renderItem(itemSignal, i), entry)
             }
-            const itemSignal = signal(item)
-            return { fnode: runDetached(() => renderItem(itemSignal, i)), itemSignal, item }
+            return entry
         },
         update: (entry, item) => _setItem(entry, item),
         insert: (parent, entry, ref) => insertFNode(parent, entry.fnode, ref),
-        remove: (entry) => _unmountNodes([entry.fnode]),
+        remove: (entry) => {
+            _unmountNodes([entry.fnode])
+            disposeRoot(entry.root)
+        },
         node: (entry) => entry.fnode.node,
         clearAll: (parent, rows) => _clearRows(parent, rows),
     }
@@ -254,6 +263,7 @@ export function hFor(sourceGetter, renderItem, keyFn, plainItems = false) {
     effects.push(() => {
         cleanup()
         _unmountNodes(entries.map(e => e.fnode))
+        for (const entry of entries) disposeRoot(entry.root)
         entries = []
         oldKeys = []
         oldList = []
@@ -274,6 +284,7 @@ export function hFor(sourceGetter, renderItem, keyFn, plainItems = false) {
  * whitespace, text) are put back in order.
  */
 function _clearRows(parent, rows) {
+    for (const row of rows) disposeRoot(row.root)
     const fnodes = rows.map(e => e.fnode)
     const rowsAreElements = fnodes.every(f => f.node.nodeType === 1)
 

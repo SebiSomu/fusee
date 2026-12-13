@@ -1,7 +1,7 @@
 // Component runtime without the string-template compiler, so components with a compiled
 // `render` (.fusee files, JSX) can leave it out of the bundle. component.js adds it back
 // for defineComponent().
-import { effect, setEffectHook, batch } from './signal.js'
+import { effect, setEffectHook, batch, getOwner } from './signal.js'
 import { NATIVE_SLOTS, insertFNode } from './h.js'
 import { attachContextResponder, resolveProvided, requestContext, findInstanceHost } from './context.js'
 
@@ -11,8 +11,15 @@ import { inject as diInject, rootInjector, runInContext, replaceActiveInjector, 
 
 let currentInstance = null
 
+// A component collects the effects created directly in its setup and render. Effects created
+// under another owner (an f-for row, an f-if branch, another effect) belong to that owner and
+// go with it; collecting them here too kept removed rows alive until the component unmounted.
+// Instances that don't record an owner (made elsewhere) keep collecting every effect.
 setEffectHook(eff => {
-    if (currentInstance) currentInstance._effects.push(eff)
+    if (!currentInstance) return
+    if (currentInstance._owner === undefined || getOwner() === currentInstance._owner) {
+        currentInstance._effects.push(eff)
+    }
 })
 
 /** Returns the component instance currently running setup or a lifecycle hook. */
@@ -212,7 +219,9 @@ export function createComponentDefinition(options, templateMounter) {
             _injector: parentInjector,
             _ownsInjector: false,
             _host: options._host || null,
-            _detachContext: null
+            _detachContext: null,
+            // Owner active while this component sets up and renders (see setEffectHook above).
+            _owner: getOwner()
         }
 
         const emit = createEmit(listeners)
@@ -237,6 +246,7 @@ export function createComponentDefinition(options, templateMounter) {
         function render(container) {
             const prevInstance = currentInstance
             currentInstance = instance
+            instance._owner = getOwner()
             try {
                 instance._element = container
                 // Before mounting the template, so custom elements connecting during it can find this scope.
@@ -345,7 +355,8 @@ export function defineAsyncComponent(loaderOrOptions) {
             _components: parentComponents,
             provides: parentProvides ? Object.create(parentProvides) : Object.create(null),
             _injector: parentInjector,
-            _ownsInjector: false
+            _ownsInjector: false,
+            _owner: getOwner()
         }
 
         let childApi = null
@@ -355,6 +366,7 @@ export function defineAsyncComponent(loaderOrOptions) {
         function render(container) {
             const prevInstance = currentInstance
             currentInstance = instance
+            instance._owner = getOwner()
             try {
                 instance._element = container
 
