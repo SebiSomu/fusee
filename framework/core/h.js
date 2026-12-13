@@ -1,5 +1,5 @@
 import { effect, batch, signal, microEffect, untrack, renderInRoot, disposeRoot } from '../core/signal.js'
-import { createEventHandler, registerDelegatedEvent, isDelegatedEvent } from '../core/event-delegation.js'
+import { createEventHandler, registerDelegatedEvent, isDelegatedEvent, needsHandlerState } from '../core/event-delegation.js'
 import { resolveElementProperty } from '../core/element-props.js'
 import { reconcileKeyed } from '../core/reconcile.js'
 
@@ -408,7 +408,10 @@ function _applyProps(el, props, effects) {
         if (key.startsWith('@')) {
             const eventName = key.slice(1)
             const { handler, modifiers = [] } = value
-            const handlerState = { timeoutId: null, throttleTimeoutId: null, lastRun: 0 }
+            // Timer state only for debounce/throttle; a plain @click allocates none.
+            const handlerState = needsHandlerState(modifiers)
+                ? { timeoutId: null, throttleTimeoutId: null, lastRun: 0 }
+                : null
             const wrappedHandler = createEventHandler(handler, modifiers, null, null, handlerState)
 
             let cleanup

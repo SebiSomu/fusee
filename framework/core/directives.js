@@ -2,7 +2,7 @@ import { signal, effect, batch } from './signal.js'
 import { evaluateExpression } from './evaluator.js'
 import { compileNode } from './compiler.js'
 import { reconcileArrays } from './reconcile.js'
-import { registerDelegatedEvent, createEventHandler, isDelegatedEvent } from './event-delegation.js'
+import { registerDelegatedEvent, createEventHandler, isDelegatedEvent, needsHandlerState } from './event-delegation.js'
 import { currentRoute, navigate } from '../router/router.js'
 
 const customDirectives = new Map()
@@ -613,11 +613,10 @@ export function processEvents(el, context, effects) {
                 const potentialFn = context[expr]
                 const isFunction = typeof potentialFn === 'function' && !potentialFn.isSignal
 
-                const handlerState = {
-                    timeoutId: null,
-                    throttleTimeoutId: null,
-                    lastRun: 0
-                }
+                // Timer state only for debounce/throttle handlers.
+                const handlerState = needsHandlerState(modifiers)
+                    ? { timeoutId: null, throttleTimeoutId: null, lastRun: 0 }
+                    : null
 
                 const wrappedHandler = createEventHandler(
                     isFunction ? potentialFn : expr,
