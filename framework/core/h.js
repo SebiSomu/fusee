@@ -48,19 +48,22 @@ export function h(tag, props = {}, children = [], isStatic = false) {
 
 /** Creates a text node that optionally updates from a reactive getter. */
 export function hText(value) {
-    const node = document.createTextNode('')
-    const effects = []
-
-    if (typeof value === 'function') {
-        const cleanup = microEffect(() => {
-            node.textContent = String(value() ?? '')
-        })
-        effects.push(cleanup)
-    } else {
-        node.textContent = String(value ?? '')
+    if (typeof value !== 'function') {
+        return { node: document.createTextNode(String(value ?? '')), effects: [] }
     }
 
-    return { node, effects }
+    // The node is created with its first value, and later runs write `data` only when the
+    // string changed: no empty node followed by a textContent write, no redundant writes.
+    let node = null
+    let current = ''
+    const cleanup = microEffect(() => {
+        const next = String(value() ?? '')
+        if (node === null) node = document.createTextNode(next)
+        else if (next !== current) node.data = next
+        current = next
+    })
+
+    return { node, effects: [cleanup] }
 }
 
 /** Creates a reactive conditional anchored by a comment node. */

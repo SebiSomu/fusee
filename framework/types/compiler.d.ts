@@ -13,3 +13,6 @@ export function compileNode(
     components: Record<string, ComponentFactory>,
     effects: (() => void)[]
 ): void
+
+/** Applies the template whitespace rule (same as the compiler) to parsed DOM, in place. */
+export function condenseWhitespace(root: Node): void

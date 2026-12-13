@@ -36,9 +36,85 @@ export function mountTemplate(template, container, context, components) {
     }
 
     container.innerHTML = rewriteBindingAttrs(processed)
+    condenseWhitespace(container)
     compileNode(container, context, components, effects)
 
     return { effects }
+}
+
+// --- Whitespace condensing -----------------------------------------------------------
+// Same rule as the Rust compiler's transformer, so a string template renders the same nodes
+// as the compiled .fusee version of it:
+// - whitespace-only text is dropped when it is the first or last child, or when it sits
+//   between two elements and contains a newline; otherwise it becomes a single space;
+// - other text has each whitespace run collapsed to one space;
+// - <pre>, <textarea>, <script>, <style> and <template> are left exactly as written.
+// The compiler sees `{{ }}` as separate nodes and drops comments, merging the text around
+// them; so text separated only by comments is handled as one run, split at its mustaches.
+
+const KEEPS_WHITESPACE = new Set(['PRE', 'TEXTAREA', 'SCRIPT', 'STYLE', 'TEMPLATE'])
+const WS_ONLY_RE = /^[ \t\n\r\f]*$/
+const WS_RUN_RE = /[ \t\n\r\f]+/g
+const NEWLINE_RE = /[\n\r]/
+const MUSTACHE_SPLIT_RE = /(\{\{[\s\S]*?\}\})/
+
+/** Neighbour of a text run: 'block' for an element, null for none. */
+function runNeighbour(node, forward) {
+    let n = forward ? node.nextSibling : node.previousSibling
+    while (n && (n.nodeType === 8 || n.nodeType === 3)) n = forward ? n.nextSibling : n.previousSibling
+    return n && n.nodeType === 1 ? 'block' : null
+}
+
+/** Condenses the text of one run (text nodes separated only by comments) between two neighbours. */
+function condenseRunText(text, before, after) {
+    // Pieces alternate text / mustache / text ...; mustaches are inline content.
+    const pieces = text.split(MUSTACHE_SPLIT_RE)
+    let out = ''
+    for (let i = 0; i < pieces.length; i++) {
+        const piece = pieces[i]
+        if (i % 2 === 1) { out += piece; continue }
+        if (piece === '') continue
+        if (!WS_ONLY_RE.test(piece)) { out += piece.replace(WS_RUN_RE, ' '); continue }
+        const prev = i === 0 ? before : 'inline'
+        const next = i === pieces.length - 1 ? after : 'inline'
+        const drop = prev === null || next === null ||
+            (prev === 'block' && next === 'block' && NEWLINE_RE.test(piece))
+        if (!drop) out += ' '
+    }
+    return out
+}
+
+/** Applies the whitespace rule to a parsed template, in place. */
+export function condenseWhitespace(root) {
+    // Decide every run against the original tree first, then apply: removing nodes while
+    // walking would change the neighbours later runs are judged against.
+    const updates = []
+    const visit = (parent) => {
+        let run = []
+        const endRun = () => {
+            if (run.length === 0) return
+            const text = run.map(n => n.data).join('')
+            const result = condenseRunText(text, runNeighbour(run[0], false), runNeighbour(run[run.length - 1], true))
+            // The compiler merges text split by a comment, so the run's text goes in its first node.
+            updates.push([run[0], result])
+            for (let i = 1; i < run.length; i++) updates.push([run[i], ''])
+            run = []
+        }
+        for (let n = parent.firstChild; n; n = n.nextSibling) {
+            if (n.nodeType === 3) run.push(n)
+            else if (n.nodeType === 8) continue
+            else {
+                endRun()
+                if (n.nodeType === 1 && !KEEPS_WHITESPACE.has(n.nodeName.toUpperCase())) visit(n)
+            }
+        }
+        endRun()
+    }
+    visit(root)
+    for (const [node, text] of updates) {
+        if (text === '') node.remove()
+        else if (text !== node.data) node.data = text
+    }
 }
 
 const TAG_RE = /<[a-zA-Z][a-zA-Z0-9-]*(?:"[^"]*"|'[^']*'|[^'">])*>/g
