@@ -31,6 +31,15 @@ export function resolveSignalValue(initial) {
     return { value: initial, hydrated: false }
 }
 
+/**
+ * Same as resolveSignalValue(initial).value, without allocating a result object when no
+ * signal scope is active (the common client-side case).
+ */
+export function resolveSignalInitial(initial) {
+    if (!currentFrame()) return initial
+    return resolveSignalValue(initial).value
+}
+
 /** Loads server-recorded signal values into the active hydration registry. */
 export function loadSignalRegistry(snapshot) {
     if (!snapshot || typeof snapshot !== 'object') return

@@ -57,3 +57,4 @@ benchmarks/
 framework/core/rust-compiler/pkg
 framework/core/rust-compiler/target
 framework/core/rust-compiler/Cargo.lock
+PERFORMANCE_PLAN.md

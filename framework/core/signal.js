@@ -1,6 +1,6 @@
 import { getInFlightStore } from './async-context.js'
 import { _registerResourceCache, getHydratedEntries } from './hydration.js'
-import { resolveSignalValue } from './signal-scope.js'
+import { resolveSignalInitial } from './signal-scope.js'
 
 let currentEffect = null
 let currentOwner = null
@@ -12,7 +12,8 @@ export function setEffectHook(fn) { onEffectCreated = fn }
 /** Registers cleanup work on the effect currently being evaluated. */
 export function onCleanup(fn) {
     if (!currentOwner) return
-    currentOwner.cleanups.add(fn)
+    // Owners allocate their cleanup set on first use; most effects never register one.
+    (currentOwner.cleanups ??= new Set()).add(fn)
 }
 
 let batchDepth = 0
@@ -74,10 +75,29 @@ function scheduleEffect(effectFn) {
     }
 }
 
+const SUBSCRIBERS = Symbol('fusee.subscribers')
+
+/** Shared by every signal (called as a method) so each signal doesn't allocate its own closure. */
+function clearSubscribers() {
+    this[SUBSCRIBERS]?.clear()
+}
+
+/** Schedules every subscriber of a signal, iterating a snapshot only when re-entry could matter. */
+function notifySubscribers(subscribers) {
+    if (subscribers.size === 0) return
+    if (subscribers.size === 1) {
+        // A single subscriber may delete and re-add itself while running; take it out first.
+        let only
+        for (const sub of subscribers) { only = sub; break }
+        scheduleEffect(only)
+        return
+    }
+    for (const sub of [...subscribers]) scheduleEffect(sub)
+}
+
 /** Creates a readable/writable reactive accessor, including reactive array helpers. */
 export function signal(initialValue) {
-    const { value: resolvedInitial } = resolveSignalValue(initialValue)
-    let value = resolvedInitial
+    let value = resolveSignalInitial(initialValue)
     const subscribers = new Set()
 
     function accessor() {
@@ -91,13 +111,14 @@ export function signal(initialValue) {
             const newValue = arguments[0]
             if (!Object.is(value, newValue)) {
                 value = newValue
-                for (const sub of [...subscribers]) scheduleEffect(sub)
+                notifySubscribers(subscribers)
             }
         }
     }
 
     accessor.isSignal = true
-    accessor._clearSubscribers = () => subscribers.clear()
+    accessor[SUBSCRIBERS] = subscribers
+    accessor._clearSubscribers = clearSubscribers
 
     if (Array.isArray(initialValue)) {
         addMutatingArrayMethods(accessor)
@@ -112,9 +133,10 @@ export function effect(fn) {
     let active = true
     let running = false
 
+    // children/cleanups are created on first use: leaf effects never nest or register cleanups.
     const owner = {
-        children: new Set(),
-        cleanups: new Set()
+        children: null,
+        cleanups: null
     }
 
     const run = () => {
@@ -153,34 +175,49 @@ export function effect(fn) {
         for (const dep of run.deps) dep.delete(run)
         run.deps.clear()
 
-        for (const child of owner.children) child()
-        owner.children.clear()
+        if (owner.children) {
+            for (const child of owner.children) child()
+            owner.children.clear()
+        }
 
-        for (const fn of owner.cleanups) fn()
-        owner.cleanups.clear()
+        if (owner.cleanups) {
+            for (const fn of owner.cleanups) fn()
+            owner.cleanups.clear()
+        }
     }
 
     if (onEffectCreated) onEffectCreated(cleanup)
     if (currentOwner) {
-        currentOwner.children.add(cleanup)
+        (currentOwner.children ??= new Set()).add(cleanup)
     }
 
     run()
     return cleanup
 }
 
-/** Creates a tracked computation without component ownership or nested cleanup. */
+/**
+ * Creates a tracked computation without component ownership or nested cleanup.
+ * Used for leaf DOM bindings (text, attributes, class): no owner, one deps set.
+ */
 export function microEffect(fn) {
     let active = true
+    let running = false
 
     const run = () => {
-        if (!active) return
+        if (!active || running) {
+            if (running) console.warn('[framework] Recursive effect detected')
+            return
+        }
+        running = true
         for (const dep of run.deps) dep.delete(run)
         run.deps.clear()
         const prev = currentEffect
         currentEffect = run
         try { fn() }
-        finally { currentEffect = prev }
+        finally {
+            currentEffect = prev
+            running = false
+        }
     }
 
     run.deps = new Set()

@@ -40,3 +40,5 @@ comet-test.go
 *.txt
 # Local-only demo apps (also outside the "files" whitelist)
 app/
+
+PERFORMANCE_PLAN.md

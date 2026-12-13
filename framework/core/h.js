@@ -437,7 +437,7 @@ function _applyProps(el, props, effects) {
         }
 
         if (key === 'f-show') {
-            const cleanup = effect(() => {
+            const cleanup = microEffect(() => {
                 el.style.display = value() ? '' : 'none'
             })
             effects.push(cleanup)
@@ -445,7 +445,7 @@ function _applyProps(el, props, effects) {
         }
 
         if (key === 'f-html') {
-            const cleanup = effect(() => {
+            const cleanup = microEffect(() => {
                 el.innerHTML = String(value() ?? '')
             })
             effects.push(cleanup)
@@ -479,7 +479,8 @@ function _applyProps(el, props, effects) {
 
         const attrName = key
         const getter = value
-        const cleanup = effect(() => {
+        // Leaf binding: microEffect has no owner, so it allocates one Set instead of three.
+        const cleanup = microEffect(() => {
             _applyAttr(el, attrName, getter())
         })
         effects.push(cleanup)
