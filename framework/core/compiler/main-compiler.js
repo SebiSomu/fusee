@@ -18,6 +18,7 @@ export function compile(source, options = {}) {
             scope: options.scope ? [...options.scope] : [],
             throwOnWarning: options.throwOnWarning ?? false,
             target,
+            templates: options.templates ?? true,
         })
         return {
             code: result.code,
@@ -72,6 +73,7 @@ export function fuseePlugin(pluginOptions = {}) {
                 ssrRuntimePath: pluginOptions.ssrRuntimePath,
                 components: pluginOptions.components,
                 scope: pluginOptions.scope,
+                templates: pluginOptions.templates,
             })
 
             for (const w of warnings) {

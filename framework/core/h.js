@@ -66,6 +66,69 @@ export function hText(value) {
     return { node, effects: [cleanup] }
 }
 
+// --- Template cloning (compiled templates) ---------------------------------------------
+// The compiler writes each static element subtree as HTML once; these helpers clone it and
+// bind its dynamic spots. They reuse h()'s own prop and text code, so a cloned element
+// behaves exactly like one built with h().
+
+/** Returns a function that clones an HTML template, parsed once on first use. */
+export function _template(html, importNode = false) {
+    let root = null
+    return () => {
+        if (root === null) {
+            // A <template> parses table parts (<tr>, <td>) and anything else as written.
+            const t = document.createElement('template')
+            t.innerHTML = html
+            root = t.content.firstChild
+        }
+        // importNode upgrades custom elements defined in this document at once, as createElement does.
+        return importNode ? document.importNode(root, true) : root.cloneNode(true)
+    }
+}
+
+/** Binds a placeholder text node, or a `<!>` marker it replaces, to a value or getter (as hText). */
+export function _text(node, value, effects) {
+    if (node.nodeType === 8) {
+        const text = document.createTextNode('')
+        node.parentNode.replaceChild(text, node)
+        node = text
+    }
+    if (typeof value !== 'function') {
+        node.data = String(value ?? '')
+        return
+    }
+    let current = null
+    effects.push(microEffect(() => {
+        const next = String(value() ?? '')
+        if (next !== current) {
+            node.data = next
+            current = next
+        }
+    }))
+}
+
+/** Binds one attribute or property to a getter, as _applyProps does for a plain binding. */
+export function _attr(el, name, getter, effects) {
+    effects.push(microEffect(() => {
+        _applyAttr(el, name, getter())
+    }))
+}
+
+/** Applies props (events, directives, attributes) exactly as h() does. */
+export function _bind(el, props, effects) {
+    _applyProps(el, props, effects)
+}
+
+/** Replaces a `<!>` marker with a framework node (f-if, f-for, component, slot, h() element). */
+export function _insert(marker, fnode, effects) {
+    const parent = marker.parentNode
+    if (fnode && fnode.node) {
+        insertFNode(parent, fnode, marker)
+        if (fnode.effects) effects.push(...fnode.effects)
+    }
+    parent.removeChild(marker)
+}
+
 /** Creates a reactive conditional anchored by a comment node. */
 export function hIf(branches) {
     const anchor  = document.createComment('f-if')

@@ -42,6 +42,8 @@ struct RustCompileOptions {
     throw_on_warning: Option<bool>,
     #[serde(default)]
     target: Option<String>,
+    #[serde(default)]
+    templates: Option<bool>,
 }
 
 #[wasm_bindgen]
@@ -64,6 +66,7 @@ pub fn compile(source: &str, options_json: &str) -> Result<String, JsValue> {
         ssr_runtime_path: opts.ssr_runtime_path,
         throw_on_warning: opts.throw_on_warning.unwrap_or(false),
         target,
+        templates: opts.templates.unwrap_or(true),
     };
 
     match main_compiler::compile(source, compile_opts) {

@@ -17,12 +17,14 @@ describe('Rust+WASM compiler — DOM mode output', () => {
         const { code } = rustCompile(source, { runtimePath: RUNTIME })
 
         expect(code).toContain('export function render(')
-        // DOM mode: uses hText() for dynamic text
-        expect(code).toContain('hText(')
+        // Template mode (default): dynamic text is bound with _text() inside a cloned template
+        expect(code).toContain('_text(')
         // Signal-aware: reads .isSignal on ctx props
         expect(code).toContain('isSignal')
         // Import from runtime
         expect(code).toContain(RUNTIME)
+        // templates: false keeps the h() output: hText() for dynamic text
+        expect(rustCompile(source, { runtimePath: RUNTIME, templates: false }).code).toContain('hText(')
     })
 
     it('compiles f-if — emits hIf() with branch conditions and preserves branch element tags', () => {
@@ -33,8 +35,11 @@ describe('Rust+WASM compiler — DOM mode output', () => {
         expect(code).toContain('hIf(')
         // f-else branch falls through as () => true
         expect(code).toContain('() => true')
-        // Preserves branch element tags (span)
-        expect(code).toContain('h("span"')
+        // Preserves branch element tags (span), as template HTML
+        expect(code).toContain('<span>Yes</span>')
+        expect(code).toContain('<span>No</span>')
+        // templates: false keeps the h() output
+        expect(rustCompile(source, { runtimePath: RUNTIME, templates: false }).code).toContain('h("span"')
     })
 
     it('compiles f-for — emits hFor() with item iterator', () => {

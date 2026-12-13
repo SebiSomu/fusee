@@ -97,7 +97,8 @@ describe('SSR Compiler & Generator (Phase 1)', () => {
         const template = `<button @click="increment">{{ count }}</button>`
         const result = compile(template, { target: 'both' })
 
-        expect(result.code).toContain('h(')
+        expect(result.code).toContain('_template(')
+        expect(compile(template, { target: 'both', templates: false }).code).toContain('h(')
         expect(result.ssrCode).toContain('async function renderSSR')
     })
 })

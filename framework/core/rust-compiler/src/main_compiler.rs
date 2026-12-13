@@ -28,6 +28,8 @@ pub struct CompileOptions {
     pub ssr_runtime_path: Option<String>,
     pub throw_on_warning: bool,
     pub target: CompileTarget,
+    /// Client output clones parsed templates (true) or builds every element with h().
+    pub templates: bool,
 }
 
 impl Default for CompileOptions {
@@ -40,6 +42,7 @@ impl Default for CompileOptions {
             ssr_runtime_path: None,
             throw_on_warning: false,
             target: CompileTarget::Client,
+            templates: true,
         }
     }
 }
@@ -86,6 +89,7 @@ pub fn compile(source: &str, options: CompileOptions) -> Result<CompileResult, C
                 GenerateOptions {
                     source: source.to_string(),
                     runtime_path: options.runtime_path.clone(),
+                    templates: options.templates,
                 },
             )
             .map_err(|e| rethrow(e, &options.filename))?;
@@ -111,6 +115,7 @@ pub fn compile(source: &str, options: CompileOptions) -> Result<CompileResult, C
                 GenerateOptions {
                     source: source.to_string(),
                     runtime_path: options.runtime_path.clone(),
+                    templates: options.templates,
                 },
             )
             .map_err(|e| rethrow(e, &options.filename))?;

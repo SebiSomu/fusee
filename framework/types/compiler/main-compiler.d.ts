@@ -9,6 +9,8 @@ export interface CompileOptions {
     filename?: string
     throwOnWarning?: boolean
     scope?: string[]
+    /** Clone parsed templates for static markup (default true); false builds every element with h(). */
+    templates?: boolean
 }
 
 export interface CompileResult {

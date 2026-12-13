@@ -111,6 +111,7 @@ export function compile(source, options = {}) {
         scope: options.scope ?? [],
         throwOnWarning: options.throwOnWarning ?? false,
         target: options.target ?? 'client',
+        templates: options.templates ?? true,
     })
 
     let deferred0, deferred1
