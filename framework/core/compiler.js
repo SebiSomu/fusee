@@ -3,7 +3,12 @@ import { processDirectives } from './directives.js'
 import { parseSlots } from './component-core.js'
 import { resolveElementProperty } from './element-props.js'
 import {
+    NEEDS_ONCE, NEEDS_ATTRS, NEEDS_COMPONENT, NEEDS_MUSTACHE, NEEDS_HTML, NEEDS_TEXT,
+    NEEDS_SNAPSHOT, NEEDS_ALL, PROBE
+} from './template-plan.js'
+import {
     evaluateExpression,
+    prepareExpression,
     parseInterpolation,
     sanitizeAttr,
     MUSTACHE_RE
@@ -187,8 +192,15 @@ function parseComponentAttrs(propsStr) {
     return attrs
 }
 
-export function compileNode(node, context, components, effects) {
-    if (node.nodeType === 1 && node.hasAttribute('f-once')) {
+/**
+ * Compiles one node and its subtree. `plan` is the template's own plan for this node (see
+ * template-plan.js), which says what it needs; without one, every step is tried, as before.
+ */
+export function compileNode(node, context, components, effects, plan = null) {
+    const flags = plan === null ? NEEDS_ALL : plan.flags
+    if (flags === 0) return
+
+    if (node.nodeType === 1 && (flags & NEEDS_ONCE) && node.hasAttribute('f-once')) {
         node.removeAttribute('f-once')
         const temporaryEffects = []
         const ownsContent = setsOwnContent(node)
@@ -208,16 +220,50 @@ export function compileNode(node, context, components, effects) {
     }
 
     if (node.nodeType === 1) {
-        const ownsContent = setsOwnContent(node)
-        if (processDirectives(node, context, components, effects)) return
-        processBindingAttrs(node, context, effects)
-        bindComponents(node, components, context, effects)
+        const ownsContent = (flags & (NEEDS_HTML | NEEDS_TEXT)) !== 0 && setsOwnContent(node)
+        if (processDirectives(node, context, components, effects, flags)) return
+        if (flags & NEEDS_ATTRS) processBindingAttrs(node, context, effects)
+        if (flags & NEEDS_COMPONENT) bindComponents(node, components, context, effects)
         if (ownsContent) return
     } else if (node.nodeType === 3) {
-        processMustaches(node, context, effects)
+        if (flags & NEEDS_MUSTACHE) processMustaches(node, context, effects, plan === null ? null : plan.parts)
+        return
     }
 
-    forEachChild(node, child => compileNode(child, context, components, effects))
+    compileChildren(node, context, components, effects, plan, flags)
+}
+
+/**
+ * Visits the children, as forEachChild() below does. The snapshot also keeps the template's
+ * child order, which is what a plan's children are indexed by; a clone whose children do not
+ * line up with it is compiled without one.
+ */
+function compileChildren(node, context, components, effects, plan, flags) {
+    const children = plan === null ? PROBE : plan.children
+    if (children === null) return
+
+    // With a plan whose children line up and none of which can move its siblings, the walk
+    // follows nextSibling, read before the child is compiled: no array per element.
+    if (children !== PROBE && !(flags & NEEDS_SNAPSHOT) && children.length === node.childNodes.length) {
+        let i = 0
+        for (let child = node.firstChild; child; i++) {
+            const next = child.nextSibling
+            const childPlan = children[i]
+            if (childPlan) compileNode(child, context, components, effects, childPlan)
+            child = next
+        }
+        return
+    }
+
+    const nodes = Array.from(node.childNodes)
+    const plans = children !== PROBE && children.length === nodes.length ? children : null
+
+    for (let i = 0; i < nodes.length; i++) {
+        const child = nodes[i]
+        if (child.parentNode !== node) continue
+        if (plans === null) compileNode(child, context, components, effects)
+        else if (plans[i]) compileNode(child, context, components, effects, plans[i])
+    }
 }
 
 /**
@@ -253,12 +299,15 @@ function compileOnce(node, context, components, effects) {
     forEachChild(node, child => compileOnce(child, context, components, effects))
 }
 
-function processMustaches(node, context, effects) {
+function processMustaches(node, context, effects, knownParts = null) {
     if (node.nodeType !== 3) return
-    const text = node.textContent
-    if (!MUSTACHE_RE.test(text)) return
+    let parts = knownParts
+    if (parts === null) {
+        const text = node.textContent
+        if (!MUSTACHE_RE.test(text)) return
+        parts = parseInterpolation(text)
+    }
 
-    const parts = parseInterpolation(text)
     const fragment = document.createDocumentFragment()
 
     for (const part of parts) {
@@ -267,9 +316,9 @@ function processMustaches(node, context, effects) {
         } else {
             const reactiveNode = document.createTextNode('')
             fragment.appendChild(reactiveNode)
-            const key = part.key
+            const evaluate = prepareExpression(part.key)
             const e = effect(() => {
-                const resolved = evaluateExpression(key, context)
+                const resolved = evaluate(context)
                 reactiveNode.textContent = String(resolved ?? '')
             })
             effects.push(e)
@@ -289,15 +338,19 @@ function processBindingAttrs(el, context, effects) {
             const expr = attr.value
             el.removeAttribute(attr.name)
 
+            const evaluate = prepareExpression(expr)
             const e = effect(() => {
-                let resolved = evaluateExpression(expr, context)
+                let resolved = evaluate(context)
                 const elementProp = realAttr !== 'class' && realAttr !== 'style'
                     ? resolveElementProperty(el, realAttr, resolved)
                     : null
                 if (elementProp) {
                     el[elementProp] = resolved
                 } else if (realAttr === 'class') {
-                    if (!el._staticClass) el._staticClass = el.getAttribute('class') || ''
+                    // Captured once, before this binding writes className: `!el._staticClass`
+                    // read it again on the next run and took the class it had just written
+                    // as static, so a class never cleared.
+                    if (el._staticClass === undefined) el._staticClass = el.getAttribute('class') || ''
                     let dynamicClass = ''
                     if (Array.isArray(resolved)) dynamicClass = resolved.filter(Boolean).join(' ')
                     else if (resolved !== null && typeof resolved === 'object') {
@@ -321,11 +374,14 @@ function processBindingAttrs(el, context, effects) {
         if (MUSTACHE_RE.test(attr.value)) {
             const attrName = attr.name
             const parts = parseInterpolation(attr.value)
+            for (const part of parts) {
+                if (part.type === 'dynamic') part.evaluate = prepareExpression(part.key)
+            }
             el.removeAttribute(attrName)
             const e = effect(() => {
                 let result = ''
                 for (const part of parts) {
-                    result += part.type === 'static' ? part.value : String(evaluateExpression(part.key, context) ?? '')
+                    result += part.type === 'static' ? part.value : String(part.evaluate(context) ?? '')
                 }
                 el.setAttribute(attrName, sanitizeAttr(attrName, result))
             })

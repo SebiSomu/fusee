@@ -14,46 +14,156 @@ export function loopVar(sig) {
     return sig
 }
 
-/** Evaluates a template expression against context values and safely unwraps signals. */
-export function evaluateExpression(expr, context, extraContext = {}, unwrapSignals = true) {
-    const keys = []
-    const values = []
+// --- Expression compilation ----------------------------------------------------------
+// An expression's identifiers, its shape and the function built for it depend only on the
+// expression text and on the names in scope, never on their values. Both are worked out
+// once and reused: without this, every binding of every row built a `new Function` and
+// rescanned the expression on creation and on each update.
 
-    const exprWithoutStrings = expr.replace(/'[^']*'|"[^"]*"/g, ' ')
-    const identifiers = new Set(exprWithoutStrings.match(/[a-zA-Z_$][a-zA-Z0-9_$]*/g) || [])
+const STRINGS_RE = /'[^']*'|"[^"]*"/g
+const IDENTIFIER_RE = /[a-zA-Z_$][a-zA-Z0-9_$]*/g
+
+// A template holds a fixed set of expressions, so these caches stay small. The caps only
+// bound a caller that builds expressions at runtime; passing them drops the caches, which
+// costs one recompilation per expression still in use.
+const MAX_EXPRESSIONS = 4096
+const MAX_VARIANTS = 64
+
+/** expression text -> { identifiers, isMultiStatement, variants } */
+const analysed = new Map()
+
+function analyse(expr) {
+    let entry = analysed.get(expr)
+    if (entry !== undefined) return entry
+
+    const withoutStrings = expr.replace(STRINGS_RE, ' ')
+    entry = {
+        identifiers: new Set(withoutStrings.match(IDENTIFIER_RE) || []),
+        // Bindings read every signal as its value; multi-statement bindings are run as written.
+        isMultiStatement: expr.includes(';') || expr.includes('console.'),
+        variants: new Map()
+    }
+
+    if (analysed.size >= MAX_EXPRESSIONS) analysed.clear()
+    analysed.set(expr, entry)
+    return entry
+}
+
+/**
+ * Builds the function for one expression, one parameter list and one set of names read as
+ * values. `signature` identifies all three, so a cached function is always the one this
+ * call would have built. A function that fails to compile is not cached: as before, a
+ * broken expression warns on every evaluation.
+ */
+function build(entry, expr, keys, values, signature, unwrapSignals) {
+    const keysToUnwrap = unwrapSignals
+        ? (entry.isMultiStatement ? [] : keys)
+        : keys.filter((_, i) => LOOP_VARS.has(values[i]))
+    const unwrapStatements = keysToUnwrap.map(id =>
+        `const __${id} = typeof ${id} === 'function' && ${id}.isSignal ? ${id}() : ${id};`
+    ).join('\n')
+    const wrappedExpr = keysToUnwrap.length ? renameUnwrapped(expr, new Set(keysToUnwrap)) : expr
+    const body = (unwrapStatements ? unwrapStatements + '\n' : '') +
+        (entry.isMultiStatement ? wrappedExpr : `return ${wrappedExpr}`)
+
+    const fn = new Function(...keys, body)
+    if (entry.variants.size >= MAX_VARIANTS) entry.variants.clear()
+    entry.variants.set(signature, fn)
+    return fn
+}
+
+/**
+ * Collects the context values an expression reads, in the order the function expects them,
+ * and the signature of that parameter list. Written into `keys` and `values`.
+ */
+function collect(entry, context, extraContext, unwrapSignals, keys, values) {
+    const identifiers = entry.identifiers
+    // '=' every name read as a value, '!' none (multi-statement), '@' only the loop
+    // variables, which depends on the values and so is marked name by name.
+    let signature = unwrapSignals ? (entry.isMultiStatement ? '!' : '=') : '@'
 
     for (const k in context) {
         if (identifiers.has(k)) {
+            const value = context[k]
             keys.push(k)
-            const val = context[k]
-            values.push(val)
+            values.push(value)
+            signature += unwrapSignals || !LOOP_VARS.has(value) ? `${k},` : `*${k},`
         }
     }
 
     for (const k in extraContext) {
         if (!keys.includes(k)) {
+            const value = extraContext[k]
             keys.push(k)
-            values.push(extraContext[k])
+            values.push(value)
+            signature += unwrapSignals || !LOOP_VARS.has(value) ? `${k},` : `*${k},`
         }
     }
 
+    return signature
+}
+
+/** Evaluates a template expression against context values and safely unwraps signals. */
+export function evaluateExpression(expr, context, extraContext = {}, unwrapSignals = true) {
+    const entry = analyse(expr)
+    const keys = []
+    const values = []
+    const signature = collect(entry, context, extraContext, unwrapSignals, keys, values)
+
     try {
-        const isMultiStatement = expr.includes(';') || expr.includes('console.')
-        // Bindings read every signal as its value; handlers (unwrapSignals false) only loop
-        // variables. Multi-statement bindings are run as written.
-        const keysToUnwrap = unwrapSignals
-            ? (isMultiStatement ? [] : keys)
-            : keys.filter((_, i) => LOOP_VARS.has(values[i]))
-        const unwrapStatements = keysToUnwrap.map(id =>
-            `const __${id} = typeof ${id} === 'function' && ${id}.isSignal ? ${id}() : ${id};`
-        ).join('\n')
-        const wrappedExpr = keysToUnwrap.length ? renameUnwrapped(expr, new Set(keysToUnwrap)) : expr
-        const body = (unwrapStatements ? unwrapStatements + '\n' : '') + (isMultiStatement ? wrappedExpr : `return ${wrappedExpr}`)
-        const fn = new Function(...keys, body)
+        const fn = entry.variants.get(signature) ?? build(entry, expr, keys, values, signature, unwrapSignals)
         return fn(...values)
     } catch (e) {
         console.warn(`[framework] Error evaluating "${expr}":`, e)
         return ''
+    }
+}
+
+/**
+ * Prepares one binding's expression for repeated evaluation. The returned function takes
+ * the context and evaluates against it; the names in scope and the compiled function are
+ * resolved on the first call and kept while the binding reads the same context object,
+ * which is what every binding a template creates does. A binding that is handed a
+ * different context, or extra names, falls back to the full lookup.
+ */
+export function prepareExpression(expr, unwrapSignals = true) {
+    const entry = analyse(expr)
+    // A handler's function depends on which of its names hold loop variables, which the
+    // values decide, so only bindings keep theirs.
+    const reusable = unwrapSignals
+    let boundContext = null
+    let boundKeys = null
+    let boundFn = null
+
+    return function evaluate(context, extraContext) {
+        if (reusable && context === boundContext && extraContext === undefined) {
+            const keys = boundKeys
+            const values = new Array(keys.length)
+            for (let i = 0; i < keys.length; i++) values[i] = context[keys[i]]
+            try {
+                return boundFn(...values)
+            } catch (e) {
+                console.warn(`[framework] Error evaluating "${expr}":`, e)
+                return ''
+            }
+        }
+
+        const keys = []
+        const values = []
+        const signature = collect(entry, context, extraContext, unwrapSignals, keys, values)
+
+        try {
+            const fn = entry.variants.get(signature) ?? build(entry, expr, keys, values, signature, unwrapSignals)
+            if (reusable && extraContext === undefined) {
+                boundContext = context
+                boundKeys = keys
+                boundFn = fn
+            }
+            return fn(...values)
+        } catch (e) {
+            console.warn(`[framework] Error evaluating "${expr}":`, e)
+            return ''
+        }
     }
 }
 

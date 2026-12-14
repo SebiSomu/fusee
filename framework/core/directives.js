@@ -1,9 +1,13 @@
 import { signal, effect, batch } from './signal.js'
-import { evaluateExpression, loopVar } from './evaluator.js'
+import { evaluateExpression, prepareExpression, loopVar } from './evaluator.js'
 import { compileNode } from './compiler.js'
 import { reconcileArrays } from './reconcile.js'
 import { registerDelegatedEvent, createEventHandler, isDelegatedEvent, needsHandlerState } from './event-delegation.js'
 import { currentRoute, navigate } from '../router/router.js'
+import {
+    buildPlan, NEEDS_FOR, NEEDS_IF, NEEDS_IS, NEEDS_SHOW, NEEDS_MODEL, NEEDS_REF, NEEDS_HTML,
+    NEEDS_TEXT, NEEDS_EVENTS, NEEDS_CUSTOM, NEEDS_CLASSLIST, NEEDS_LINK, NEEDS_CLOAK, NEEDS_ALL
+} from './template-plan.js'
 
 const customDirectives = new Map()
 
@@ -56,8 +60,9 @@ export function processCustomDirectives(el, context, effects) {
         }
 
         if (typeof definition.updated === 'function') {
+            const evaluate = prepareExpression(expression)
             effects.push(effect(() => {
-                const newValue = evaluateExpression(expression, context)
+                const newValue = evaluate(context)
 
                 if (!Object.is(binding.value, newValue)) {
                     binding.value = newValue
@@ -74,22 +79,26 @@ export function processCustomDirectives(el, context, effects) {
     }
 }
 
-/** Runs structural directives first, then ordinary bindings and event processing. */
-export function processDirectives(root, context, components, effects) {
-    if (processFor(root, context, components, effects)) return true
-    if (processIf(root, context, components, effects)) return true
-    if (processIs(root, context, components, effects)) return true
+/**
+ * Runs structural directives first, then ordinary bindings and event processing. `flags` is
+ * what the template's plan says this node needs (see template-plan.js); the default tries
+ * every directive, as before.
+ */
+export function processDirectives(root, context, components, effects, flags = NEEDS_ALL) {
+    if ((flags & NEEDS_FOR) && processFor(root, context, components, effects)) return true
+    if ((flags & NEEDS_IF) && processIf(root, context, components, effects)) return true
+    if ((flags & NEEDS_IS) && processIs(root, context, components, effects)) return true
 
-    processShow(root, context, effects)
-    processModel(root, context, effects)
-    processRefs(root, context)
-    processHtml(root, context, effects)
-    processText(root, context, effects)
-    processEvents(root, context, effects)
-    processCustomDirectives(root, context, effects)
-    processClassList(root, context, effects)
-    processLinks(root, effects)
-    processCloak(root)
+    if (flags & NEEDS_SHOW) processShow(root, context, effects)
+    if (flags & NEEDS_MODEL) processModel(root, context, effects)
+    if (flags & NEEDS_REF) processRefs(root, context)
+    if (flags & NEEDS_HTML) processHtml(root, context, effects)
+    if (flags & NEEDS_TEXT) processText(root, context, effects)
+    if (flags & NEEDS_EVENTS) processEvents(root, context, effects)
+    if (flags & NEEDS_CUSTOM) processCustomDirectives(root, context, effects)
+    if (flags & NEEDS_CLASSLIST) processClassList(root, context, effects)
+    if (flags & NEEDS_LINK) processLinks(root, effects)
+    if (flags & NEEDS_CLOAK) processCloak(root)
 
     return false
 }
@@ -165,6 +174,12 @@ export function processFor(el, context, components, effects) {
         el.removeAttribute(':key')
     }
 
+    const evaluateItems = prepareExpression(arrayExpr)
+    const evaluateKey = keyExpr ? prepareExpression(keyExpr) : null
+    // One scope for the key loop: a key is read from it one item at a time and the scope is
+    // never kept (rows build their own below), so an object per item was waste.
+    const keyScope = evaluateKey ? Object.create(context) : null
+
     const anchor = document.createComment('f-for')
     const parent = el.parentNode
     parent.insertBefore(anchor, el)
@@ -172,10 +187,14 @@ export function processFor(el, context, components, effects) {
     const templateNode = el.cloneNode(true)
     parent.removeChild(el)
 
+    // What each node of a row needs, worked out once from the template instead of probed
+    // again on every clone.
+    const rowPlan = buildPlan(templateNode)
+
     let oldRenderedNodes = []
 
     effects.push(effect(() => {
-        const rawItems = evaluateExpression(arrayExpr, context)
+        const rawItems = evaluateItems(context)
         let items = []
 
         if (Array.isArray(rawItems)) {
@@ -186,15 +205,18 @@ export function processFor(el, context, components, effects) {
             items = Object.entries(rawItems).map(([key, value], index) => ({ value, key, rawIndex: index }))
         }
 
-        const newItemsWithKeys = items.map((item, index) => {
-            const itemContext = Object.create(context)
-            itemContext[itemName] = item.value
-            if (keyName) itemContext[keyName] = item.hasOwnProperty('key') ? item.key : item.rawIndex
-            if (indexName) itemContext[indexName] = index
-
-            const key = keyExpr ? evaluateExpression(keyExpr, itemContext) : item.rawIndex
-            return { item, key, index }
-        })
+        const newItemsWithKeys = new Array(items.length)
+        for (let index = 0; index < items.length; index++) {
+            const item = items[index]
+            let key = item.rawIndex
+            if (evaluateKey) {
+                keyScope[itemName] = item.value
+                if (keyName) keyScope[keyName] = item.hasOwnProperty('key') ? item.key : item.rawIndex
+                if (indexName) keyScope[indexName] = index
+                key = evaluateKey(keyScope)
+            }
+            newItemsWithKeys[index] = { item, key, index }
+        }
 
         const parentNode = anchor.parentNode
 
@@ -212,7 +234,7 @@ export function processFor(el, context, components, effects) {
 
                 const clone = templateNode.cloneNode(true)
                 const childEffects = []
-                compileNode(clone, itemContext, components, childEffects)
+                if (rowPlan !== null) compileNode(clone, itemContext, components, childEffects, rowPlan)
 
                 return { node: clone, effects: childEffects, context: itemContext, key: newItem.key }
             },
@@ -288,7 +310,8 @@ export function processIf(el, context, components, effects) {
         .map(item => ({
             template: item.node.cloneNode(true),
             expr: item.expr,
-            type: item.type
+            type: item.type,
+            evaluate: item.type === 'else' ? null : prepareExpression(item.expr)
         }))
 
     const anchor = document.createComment('f-condition-anchor')
@@ -303,7 +326,7 @@ export function processIf(el, context, components, effects) {
     effects.push(effect(() => {
         let nextIndex = -1
         for (let i = 0; i < templates.length; i++) {
-            const isMatch = templates[i].type === 'else' ? true : evaluateExpression(templates[i].expr, context)
+            const isMatch = templates[i].type === 'else' ? true : templates[i].evaluate(context)
             if (isMatch) {
                 nextIndex = i
                 break
@@ -357,9 +380,10 @@ export function processIs(el, context, components, effects) {
     const cache = new Map()
     let activeKey = null
     let activeCleanup = []
+    const evaluate = prepareExpression(expr)
 
     effects.push(effect(() => {
-        const rawValue = evaluateExpression(expr, context)
+        const rawValue = evaluate(context)
 
         if (rawValue === activeKey) return
 
@@ -447,8 +471,9 @@ export function processShow(el, context, effects) {
     el.removeAttribute('f-show')
     const originalDisplay = el.style.display === 'none' ? '' : el.style.display
 
+    const evaluate = prepareExpression(expr)
     effects.push(effect(() => {
-        const val = evaluateExpression(expr, context)
+        const val = evaluate(context)
         el.style.display = val ? originalDisplay : 'none'
     }))
 }
@@ -464,8 +489,9 @@ export function processHtml(el, context, effects) {
         console.warn(`[framework] f-html can expose the site to XSS. Use only with trusted content.`)
     }
 
+    const evaluate = prepareExpression(expr)
     effects.push(effect(() => {
-        const val = evaluateExpression(expr, context)
+        const val = evaluate(context)
         el.innerHTML = String(val ?? '')
     }))
 }
@@ -736,8 +762,9 @@ export function processText(el, context, effects) {
     if (el.nodeType !== 1 || !el.hasAttribute('f-text')) return
     const expr = el.getAttribute('f-text')
     el.removeAttribute('f-text')
+    const evaluate = prepareExpression(expr)
     effects.push(effect(() => {
-        const val = evaluateExpression(expr, context)
+        const val = evaluate(context)
         el.textContent = String(val ?? '')
     }))
 }
@@ -757,9 +784,10 @@ export function processClassList(el, context, effects) {
     el.removeAttribute('f-classList')
 
     const appliedClasses = new Set()
+    const evaluate = prepareExpression(expr)
 
     const e = effect(() => {
-        const result = evaluateExpression(expr, context)
+        const result = evaluate(context)
 
         if (!result || typeof result !== 'object') {
             console.warn(`[framework] f-classList must evaluate to an object, got: ${typeof result}`)
