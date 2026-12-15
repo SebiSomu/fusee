@@ -198,7 +198,8 @@ impl<'a> SSRGenerator<'a> {
         let needs_anchor = node.props.iter().any(|p| match p {
             Prop::Binding(_) => true,
             Prop::Event(_) => true,
-            Prop::Directive(d) => !["if", "else-if", "else", "for"].contains(&d.name.as_str()),
+            // f-virtual only changes how the client renders the list: rows render as without it.
+            Prop::Directive(d) => !["if", "else-if", "else", "for", "virtual"].contains(&d.name.as_str()),
             Prop::Attribute(_) => false,
         });
         let anchor_id = if needs_anchor { Some(self.next_anchor()) } else { None };

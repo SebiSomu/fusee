@@ -244,31 +244,7 @@ export function hFor(sourceGetter, renderItem, keyFn, plainItems = false, plainK
     keyEvaluatorGetter.isSignal = true
     const mounted = _createMountTracker()
 
-    // Row operations for the shared keyed reconciler (reconcile.js).
-    const rowOps = {
-        create(item, i) {
-            // Each row renders in its own owner, so its effects and onCleanup callbacks belong
-            // to the row (not to this list effect or the surrounding component) and go with it.
-            // `root` stays null when nothing registered with it, as for most rows.
-            const entry = { fnode: null, root: null, itemSignal: null, item }
-            if (plainItems) {
-                entry.fnode = renderInRoot(() => renderItem(item, i), entry)
-            } else {
-                const itemSignal = signal(item)
-                entry.itemSignal = itemSignal
-                entry.fnode = renderInRoot(() => renderItem(itemSignal, i), entry)
-            }
-            return entry
-        },
-        update: (entry, item) => _setItem(entry, item),
-        insert: (parent, entry, ref) => insertFNode(parent, entry.fnode, ref),
-        remove: (entry) => {
-            _unmountNode(entry.fnode)
-            disposeRoot(entry.root)
-        },
-        node: (entry) => entry.fnode.node,
-        clearAll: (parent, rows) => _clearRows(parent, rows),
-    }
+    const rowOps = _createRowOps(renderItem, plainItems, 0)
 
     const cleanup = effect(() => {
         mounted.track()
@@ -318,6 +294,266 @@ export function hFor(sourceGetter, renderItem, keyFn, plainItems = false, plainK
         _getNodes: () => entries.map(e => e.fnode),
         _afterInsert: mounted.resume,
     }
+}
+
+/**
+ * Row operations for the shared keyed reconciler (reconcile.js), used by hFor and
+ * hVirtualFor. A row created at position `i` of the reconciled items gets the index
+ * `offset.value + i` (hVirtualFor reconciles a window of the list; hFor passes 0).
+ */
+function _createRowOps(renderItem, plainItems, offset) {
+    const base = typeof offset === 'number' ? { value: offset } : offset
+    return {
+        create(item, i) {
+            const index = base.value + i
+            // Each row renders in its own owner, so its effects and onCleanup callbacks belong
+            // to the row (not to this list effect or the surrounding component) and go with it.
+            // `root` stays null when nothing registered with it, as for most rows.
+            const entry = { fnode: null, root: null, itemSignal: null, item }
+            if (plainItems) {
+                entry.fnode = renderInRoot(() => renderItem(item, index), entry)
+            } else {
+                const itemSignal = signal(item)
+                entry.itemSignal = itemSignal
+                entry.fnode = renderInRoot(() => renderItem(itemSignal, index), entry)
+            }
+            return entry
+        },
+        update: (entry, item) => _setItem(entry, item),
+        insert: (parent, entry, ref) => insertFNode(parent, entry.fnode, ref),
+        remove: (entry) => {
+            _unmountNode(entry.fnode)
+            disposeRoot(entry.root)
+        },
+        node: (entry) => entry.fnode.node,
+        clearAll: (parent, rows) => _clearRows(parent, rows),
+    }
+}
+
+/**
+ * A keyed list that renders only the rows in view (`f-virtual` on an f-for, JSX
+ * `<VirtualFor>`): the visible rows plus `overscan` rows on each side, between two spacer
+ * elements whose heights stand for the rows above and below. For lists too long for the
+ * browser to lay out every row; rows must all have the same height.
+ *
+ * Arguments as hFor, then options:
+ *   itemHeight  row height in px, a number or a getter; 0 or less measures the first row
+ *   overscan    rows rendered beyond each edge of the view (default 4)
+ *   scroller    the element that scrolls (default: the nearest ancestor whose overflow-y is
+ *               auto or scroll, else the window)
+ *
+ * Rows are matched by key as in hFor, so scrolling by one row creates one row and removes
+ * one; rows that stay in view are kept. A row's index is its position in the whole list.
+ */
+export function hVirtualFor(sourceGetter, renderItem, keyFn, options = {}) {
+    const plainItems = options.plainItems ?? false
+    const plainKey = options.plainKey ?? plainItems
+    const overscan = options.overscan ?? 4
+    const itemHeight = options.itemHeight ?? 0
+
+    const anchor = document.createComment('f-virtual')
+    const effects = []
+    const mounted = _createMountTracker()
+    // Bumped when scrolling or resizing moves the window, to render it again.
+    const tick = signal(0)
+
+    let entries = []
+    let oldKeys = []
+    let oldSlice = []
+    let first = 0
+    let last = 0
+    let total = 0
+    let top = null
+    let bottom = null
+    let scroller = null
+    let measured = 0
+    let _keyEvalCurrent = null
+    const keyEvaluatorGetter = () => _keyEvalCurrent
+    keyEvaluatorGetter.isSignal = true
+    const offset = { value: 0 }
+    const rowOps = _createRowOps(renderItem, plainItems, offset)
+
+    const givenHeight = () => (typeof itemHeight === 'function' ? itemHeight() : itemHeight)
+    const rowHeight = () => {
+        const h = givenHeight()
+        if (h > 0) return h
+        return measured > 0 ? measured : ESTIMATED_ROW_HEIGHT
+    }
+
+    /** The rows [first, last) to render for a list of `count` rows of height `h`. */
+    const windowFor = (count, h) => {
+        let viewTop = 0
+        let viewHeight
+        if (!listening) return [0, Math.min(count, Math.ceil(window.innerHeight / h) + overscan)]
+        if (scroller !== null) {
+            viewTop = scroller.getBoundingClientRect().top + (scroller.clientTop || 0)
+            viewHeight = scroller.clientHeight
+        } else {
+            viewHeight = window.innerHeight
+        }
+        // How far the start of the list is above the top of the view.
+        const scrolled = viewTop - top.getBoundingClientRect().top
+        const from = Math.max(0, Math.floor(scrolled / h) - overscan)
+        if (from >= count) {
+            // Scrolled past the end (the list got shorter): the last screenful, until the
+            // browser moves the scroll position back and the view is read again.
+            return [Math.max(0, count - Math.ceil(viewHeight / h) - overscan), count]
+        }
+        const to = Math.min(count, Math.max(from, Math.ceil((scrolled + viewHeight) / h) + overscan))
+        return [from, to]
+    }
+
+    // On scroll and resize: render again only when the window moved.
+    const onViewChange = () => {
+        if (top === null || !top.isConnected) return
+        const [from, to] = windowFor(total, rowHeight())
+        if (from !== first || to !== last) tick(untrack(tick) + 1)
+    }
+    const target = () => scroller ?? window
+
+    // The list is often rendered before its element is in the document (a template is built
+    // detached, then inserted), when neither the scroller nor any position can be known. Until
+    // then the window is the first screenful; once connected, the scroller is looked up, the
+    // listeners are added and the window is placed.
+    let listening = false
+    let pendingFrame = null
+    const nextFrame = typeof requestAnimationFrame === 'function'
+        ? requestAnimationFrame
+        : (fn) => setTimeout(fn, 16)
+    const cancelFrame = typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : clearTimeout
+    const connect = () => {
+        pendingFrame = null
+        if (listening || top === null) return
+        if (!top.isConnected) {
+            pendingFrame = nextFrame(connect)
+            return
+        }
+        scroller = options.scroller ?? _findScroller(top.parentNode)
+        target().addEventListener('scroll', onViewChange, { passive: true })
+        window.addEventListener('resize', onViewChange, { passive: true })
+        listening = true
+        onViewChange()
+    }
+
+    const cleanup = effect(() => {
+        mounted.track()
+        tick()
+        const list = sourceGetter() ?? []
+        const parent = anchor.parentNode
+
+        if (!parent) return mounted.defer()
+
+        if (top === null) {
+            top = _createSpacer(parent)
+            bottom = _createSpacer(parent)
+            parent.insertBefore(top, anchor)
+            parent.insertBefore(bottom, anchor)
+            queueMicrotask(connect)
+        }
+
+        total = list.length
+        const h = rowHeight()
+        ;[first, last] = windowFor(total, h)
+        const slice = list.slice(first, last)
+
+        const keys = new Array(slice.length)
+        for (let i = 0; i < slice.length; i++) {
+            let key
+            if (plainKey) {
+                key = keyFn(slice[i], first + i)
+            } else {
+                _keyEvalCurrent = slice[i]
+                key = keyFn(keyEvaluatorGetter, first + i)
+            }
+            keys[i] = key === undefined ? first + i : key
+        }
+
+        top.style.height = `${first * h}px`
+        bottom.style.height = `${(total - last) * h}px`
+        offset.value = first
+        // The old slice is a copy taken when it was rendered, so it holds the items its rows
+        // last got even when the list array was changed in place.
+        entries = untrack(() => reconcileKeyed(parent, bottom, entries, oldKeys, keys, slice, rowOps, oldSlice))
+        oldKeys = keys
+        oldSlice = slice
+
+        // No height given: measure the first row once one is laid out, and place the window
+        // again if the estimate was off.
+        if (measured === 0 && entries.length > 0 && !(untrack(givenHeight) > 0)) {
+            const node = entries[0].fnode.node
+            const height = node.nodeType === 1 ? node.getBoundingClientRect().height : 0
+            if (height > 0) {
+                measured = height
+                if (height !== h) queueMicrotask(onViewChange)
+            }
+        }
+    })
+
+    effects.push(() => {
+        cleanup()
+        if (pendingFrame !== null) cancelFrame(pendingFrame)
+        if (listening) {
+            target().removeEventListener('scroll', onViewChange)
+            window.removeEventListener('resize', onViewChange)
+            listening = false
+        }
+        _unmountNodes(entries.map(e => e.fnode))
+        for (const entry of entries) disposeRoot(entry.root)
+        top?.remove()
+        bottom?.remove()
+        top = bottom = null
+        entries = []
+        oldKeys = []
+        oldSlice = []
+    })
+
+    return {
+        node: anchor,
+        effects,
+        _isFor: true,
+        _getNodes: () => entries.map(e => e.fnode),
+        _afterInsert: mounted.resume,
+    }
+}
+
+// Row height assumed until the first row can be measured, when no height is given.
+const ESTIMATED_ROW_HEIGHT = 32
+
+/**
+ * A spacer that takes the height of the rows it stands for. It is an element the parent may
+ * hold (a table row in a table section, a list item in a list), so the parent stays valid.
+ */
+function _createSpacer(parent) {
+    const tag = parent.nodeName.toUpperCase()
+    let spacer
+    if (tag === 'TBODY' || tag === 'THEAD' || tag === 'TFOOT' || tag === 'TABLE') {
+        spacer = document.createElement('tr')
+        const cell = document.createElement('td')
+        cell.colSpan = 1000
+        cell.style.cssText = 'padding:0;border:0'
+        spacer.appendChild(cell)
+    } else if (tag === 'UL' || tag === 'OL' || tag === 'MENU') {
+        spacer = document.createElement('li')
+        spacer.style.listStyle = 'none'
+    } else {
+        spacer = document.createElement('div')
+    }
+    spacer.style.margin = '0'
+    spacer.style.padding = '0'
+    spacer.style.border = '0'
+    spacer.style.visibility = 'hidden'
+    spacer.setAttribute('aria-hidden', 'true')
+    spacer.setAttribute('data-f-virtual-spacer', '')
+    return spacer
+}
+
+/** The nearest ancestor that scrolls vertically, or null for the window. */
+function _findScroller(from) {
+    for (let el = from; el && el.nodeType === 1; el = el.parentElement) {
+        const overflowY = getComputedStyle(el).overflowY
+        if (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') return el
+    }
+    return null
 }
 
 /**

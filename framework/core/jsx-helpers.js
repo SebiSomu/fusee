@@ -1,4 +1,4 @@
-import { hFor, hIf, hText } from './h.js'
+import { hFor, hVirtualFor, hIf, hText } from './h.js'
 
 /**
  * Flattens JSX children into a single array of fnodes, dropping
@@ -165,6 +165,27 @@ export function For(props) {
         : (_itemGetter, index) => index
 
     return hFor(sourceGetter, renderItem, keyFn)
+}
+
+/**
+ * `<VirtualFor each={items} key={item => item.id} itemHeight={32}>{(item, index) => <li>...</li>}</VirtualFor>`
+ * As <For>, but renders only the rows in view, between two spacers (hVirtualFor). Rows must
+ * all be `itemHeight` px high (omit it to measure the first row). Put it in an element that
+ * scrolls (overflow-y: auto and a height), or pass that element as `scroller`; otherwise the
+ * window is the view. `overscan` rows are rendered beyond each edge (default 4).
+ */
+export function VirtualFor(props) {
+    const sourceGetter = typeof props.each === 'function' ? props.each : () => props.each
+    const renderItem = Array.isArray(props.children) ? props.children[0] : props.children
+    const keyFn = props.key
+        ? (itemGetter, index) => props.key(itemGetter(), index)
+        : (_itemGetter, index) => index
+
+    return hVirtualFor(sourceGetter, renderItem, keyFn, {
+        itemHeight: props.itemHeight,
+        overscan: props.overscan,
+        scroller: props.scroller,
+    })
 }
 
 /**

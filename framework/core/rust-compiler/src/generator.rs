@@ -624,16 +624,25 @@ impl<'a> Generator<'a> {
     }
 
     fn gen_for_node(&mut self, node: &Node, for_dir: &DirectiveNode) -> Result<String, CompileError> {
-        self.imports.add("hFor");
         let for_arg = for_dir.arg.as_ref().expect("f-for must have parsed arg");
         let item = for_arg.item.clone();
         let index = for_arg.index.clone();
         let source_js = self.wrap_expr(&for_arg.source);
 
         let props = node.props().cloned().unwrap_or_default();
+        // `f-virtual="<row height>"` renders only the rows in view (hVirtualFor). Its value is
+        // read in the component's scope, not the row's.
+        let virtual_height = props
+            .iter()
+            .find_map(|p| p.as_directive().filter(|d| d.name == "virtual"))
+            .map(|d| d.expression.as_ref().map(|e| e.content.clone()).unwrap_or_default());
+        let virtual_height_js = virtual_height.map(|h| {
+            if h.trim().is_empty() { "0".to_string() } else { self.wrap_expr(&h) }
+        });
+        self.imports.add(if virtual_height_js.is_some() { "hVirtualFor" } else { "hFor" });
         let inner_props: Vec<Prop> = props
             .into_iter()
-            .filter(|p| !matches!(p, Prop::Directive(d) if d.name == "for"))
+            .filter(|p| !matches!(p, Prop::Directive(d) if d.name == "for" || d.name == "virtual"))
             .collect();
 
         let key_binding = inner_props
@@ -680,6 +689,20 @@ impl<'a> Generator<'a> {
         self.item_scopes.pop();
         self.loop_keys.pop();
         let inner_js = inner_js?;
+
+        if let Some(height_js) = virtual_height_js {
+            return Ok(format!(
+                "hVirtualFor(\n        () => {},\n        {} => {},\n        {} => {},\n        {{ plainItems: {}, plainKey: {}, itemHeight: () => ({}) }}\n    )",
+                source_js,
+                item_param_str,
+                inner_js,
+                item_param_str,
+                key_js,
+                plain_items,
+                plain_items || plain_key,
+                height_js
+            ));
+        }
 
         Ok(format!(
             "hFor(\n        () => {},\n        {} => {},\n        {} => {}{}\n    )",
@@ -1334,6 +1357,31 @@ mod loop_tests {
     fn identity_key_on_a_row_that_calls_the_accessor_is_a_plain_key() {
         let code = client(r#"<ul><li f-for="tag in tags" :key="tag">{{ tag().name }}</li></ul>"#, true);
         assert!(code.contains("(tag) => tag,\n        false,\n        true"), "{code}");
+    }
+
+    #[test]
+    fn f_virtual_renders_a_virtual_list() {
+        let code = client(
+            r#"<table><tbody><tr f-for="row in rows" :key="row" f-virtual="30"><td>{{ row.id }}</td></tr></tbody></table>"#,
+            true,
+        );
+        assert!(code.contains("hVirtualFor("), "{code}");
+        assert!(!code.contains("hFor("), "{code}");
+        assert!(code.contains("{ plainItems: true, plainKey: true, itemHeight: () => (30) }"), "{code}");
+        // The directive is not rendered on the row.
+        assert!(!code.contains("f-virtual"), "{code}");
+
+        let by_id = client(r#"<ul><li f-for="row in rows" :key="row.id" f-virtual="rowHeight()">{{ row.id }}</li></ul>"#, true);
+        assert!(by_id.contains("(row) => row.id,\n        { plainItems: false, plainKey: true, itemHeight: () => (_ctx.rowHeight()) }"), "{by_id}");
+
+        // The height is read in the component's scope, even when it shares the item's name.
+        let h = client(r#"<ul><li f-for="row in rows" f-virtual="row">x</li></ul>"#, false);
+        assert!(h.contains("itemHeight: () => ((typeof _ctx.row === 'function'"), "{h}");
+
+        // SSR renders every row, as without f-virtual.
+        let plain = ssr(r#"<ul><li f-for="row in rows">{{ row.id }}</li></ul>"#);
+        let virtual_list = ssr(r#"<ul><li f-for="row in rows" f-virtual="30">{{ row.id }}</li></ul>"#);
+        assert_eq!(plain, virtual_list);
     }
 
     #[test]

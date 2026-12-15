@@ -7,6 +7,7 @@ import { h, createComponent } from './h.js'
 import {
     Fragment,
     For,
+    VirtualFor,
     Show,
     Slot,
     on,
@@ -17,7 +18,7 @@ import {
 } from './jsx-helpers.js'
 import { defineCompiledComponent as coreDefineComponent } from './component-core.js'
 
-export { Fragment, For, Show, Slot, on }
+export { Fragment, For, VirtualFor, Show, Slot, on }
 
 /**
  * Wraps defineComponent so JSX can tell "a fusée component" apart from a

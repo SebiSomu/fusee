@@ -63,6 +63,28 @@ Fusée is a custom, high-performance fine-grained reactive JavaScript framework 
 - A `:class` binding writes the element's class only when the class it computes changes, and
   a template element whose first class is empty is not touched at all. Classes added from
   outside (`classList.add`) are therefore kept until the binding's own class changes.
+- **Very long lists.** Past a few thousand rows the browser's layout and paint of every row cost
+  more than any framework work. Two ways out:
+  - `content-visibility: auto` lets the browser skip layout and paint of rows off screen, with
+    no framework code. It needs block-level rows (`li`, `div`); it has no effect on table rows.
+    ```css
+    .row { content-visibility: auto; contain-intrinsic-size: auto 32px; }
+    ```
+  - `f-virtual="<row height in px>"` on an `f-for` renders only the rows in view (plus 4 on
+    each side) between two spacer elements, in compiled templates (`.fusee`, the compiler
+    plugin); in JSX, `<VirtualFor each={rows} key={r => r.id} itemHeight={32}>`. Every row must
+    have that height (`f-virtual="0"` measures the first row). The list scrolls with its nearest
+    ancestor that has `overflow-y: auto` (give it a height), else with the page. Rows are
+    matched by key as in `f-for`, and a row's index is its position in the whole list. Works in
+    tables: the spacers are table rows. SSR renders every row; string templates ignore
+    `f-virtual` with a warning.
+    ```html
+    <div style="height: 600px; overflow-y: auto">
+      <table><tbody>
+        <tr f-for="row in rows" :key="row" f-virtual="30"><td>{{ row.label }}</td></tr>
+      </tbody></table>
+    </div>
+    ```
 - Rows keep less memory per binding: a text or attribute binding keeps its state on its effect
   instead of in two closures, a binding that reads no signal (such as `{{ row.id }}` with
   `:key="row"`) is not kept at all, and a compiled row collects its effects in one array of the

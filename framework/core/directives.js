@@ -150,6 +150,8 @@ export function processModel(el, context, effects) {
     }
 }
 
+let warnedVirtual = false
+
 /** Expands f-for into keyed reactive DOM entries for arrays, ranges, or objects. */
 export function processFor(el, context, components, effects) {
     if (el.nodeType !== 1 || !el.hasAttribute('f-for')) return false
@@ -172,6 +174,16 @@ export function processFor(el, context, components, effects) {
     if (keyExpr) {
         el.removeAttribute('data-bind-key')
         el.removeAttribute(':key')
+    }
+
+    // f-virtual is for compiled templates and JSX (hVirtualFor). A string template renders every
+    // row; the attribute is dropped so it is not left on the rows.
+    if (el.hasAttribute('f-virtual')) {
+        el.removeAttribute('f-virtual')
+        if (!warnedVirtual) {
+            warnedVirtual = true
+            console.warn('[framework] f-virtual needs a compiled template (.fusee, compiler plugin) or JSX <VirtualFor>; this string template renders every row.')
+        }
     }
 
     const evaluateItems = prepareExpression(arrayExpr)

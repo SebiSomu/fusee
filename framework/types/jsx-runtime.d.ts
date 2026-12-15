@@ -44,6 +44,18 @@ export declare function For<T>(props: {
     children: (item: Signal<T>, index: number) => JSX.Element
 }): JSX.Element
 
+export declare function VirtualFor<T>(props: {
+    each: MaybeSignal<T[]>
+    key?: (item: T, index: number) => string | number
+    /** Row height in px; all rows must share it. Omit it to measure the first row. */
+    itemHeight?: number | (() => number)
+    /** Rows rendered beyond each edge of the view (default 4). */
+    overscan?: number
+    /** The element that scrolls (default: nearest ancestor with overflow-y auto/scroll, else the window). */
+    scroller?: HTMLElement
+    children: (item: Signal<T>, index: number) => JSX.Element
+}): JSX.Element
+
 export declare function Show<T>(props: {
     when: MaybeSignal<T>
     fallback?: JSX.Element | (() => JSX.Element)
