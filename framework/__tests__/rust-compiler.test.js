@@ -48,8 +48,9 @@ describe('Rust+WASM compiler — DOM mode output', () => {
 
         expect(code).toContain('export function render(')
         expect(code).toContain('hFor(')
-        // hFor passes each item as an accessor, so item references read through it
-        expect(code).toContain('(item) => item().id')
+        // hFor passes each item as an accessor, so item references read through it; a key that
+        // is a path on the item gets the plain item (PERFORMANCE_PLAN_2, weak area 4)
+        expect(code).toContain('(item) => item.id')
         expect(code).toContain('String(item().name)')
     })
 

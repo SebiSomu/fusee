@@ -2,6 +2,8 @@ import { describe, it, expect } from 'vitest'
 import * as hRuntime from '../core/h.js'
 import { compile } from '../core/compiler/main-compiler.js'
 import { signal, selector, effect, batch, onCleanup } from '../core/signal.js'
+import v8 from 'node:v8'
+import vm from 'node:vm'
 
 // Weak area 3 of PERFORMANCE_PLAN_2: clearing and replacing a list.
 // - _clearRows makes one pass over the rows and builds no array of their fnodes.
@@ -203,5 +205,83 @@ describe('clearing rows', () => {
         batch(() => fresh[0].label('new'))
         expect(container.querySelector('tr').textContent).toBe('500new')
         expect(container.querySelectorAll('tr')).toHaveLength(10)
+    })
+})
+
+// When the last key in use goes idle (a list was cleared), selector() drops its key map at
+// once, instead of keeping every idle key until the selector is used again. The map is
+// internal, so these tests watch the keys themselves: object keys held only by the selector
+// must be collectable after a clear.
+describe('selector() keeps no keys after a clear', () => {
+    let gc
+    try {
+        // Lets a test force a collection without --expose-gc on the command line.
+        v8.setFlagsFromString('--expose_gc')
+        gc = vm.runInNewContext('gc')
+    } catch {
+        gc = null
+    }
+    // A WeakRef's target stays alive until the current job ends, so wait a task first.
+    const collect = async () => {
+        await new Promise(r => setTimeout(r, 0))
+        gc()
+        await new Promise(r => setTimeout(r, 0))
+        gc()
+    }
+
+    it('can force a collection here', () => {
+        expect(typeof gc).toBe('function')
+    })
+
+    it('lets keys go once every reader is gone (effects)', async () => {
+        const isSelected = selector(signal(null))
+        let keys = Array.from({ length: 50 }, (_, i) => ({ id: i }))
+        const refs = keys.map(k => new WeakRef(k))
+        let stops = keys.map(k => effect(() => { isSelected(k) }))
+        stops.forEach(stop => stop())
+        stops = null
+        keys = null
+        await collect()
+        expect(refs.filter(r => r.deref() !== undefined).length).toBe(0)
+        // The selector still works afterwards.
+        const key = { id: 'x' }
+        let seen
+        const stop = effect(() => { seen = isSelected(key) })
+        expect(seen).toBe(false)
+        stop()
+    })
+
+    it('keeps keys that still have a reader', async () => {
+        const selectedId = signal(null)
+        const isSelected = selector(selectedId)
+        const kept = { id: 'kept' }
+        let keys = Array.from({ length: 10 }, (_, i) => ({ id: i }))
+        const stops = keys.map(k => effect(() => { isSelected(k) }))
+        let seen
+        effect(() => { seen = isSelected(kept) })
+        stops.forEach(stop => stop())
+        keys = null
+        await collect()
+        // `kept` still has its reader, so its key node is still updated.
+        selectedId(kept)
+        expect(seen).toBe(true)
+        selectedId(null)
+        expect(seen).toBe(false)
+    })
+
+    it('lets row keys go after a compiled list is cleared', async () => {
+        const rows = signal([])
+        const isSelected = selector(signal(null))
+        const ROW_KEYS = `<table><tbody><tr f-for="row in rows" :key="row" :class="_ctx.isSelected(row) ? 'danger' : ''"><td>{{ row.id }}</td></tr></tbody></table>`
+        const container = mountTable(ROW_KEYS, { rows, isSelected })
+        let list = makeRows(100, 1)
+        const refs = list.map(r => new WeakRef(r))
+        rows(list)
+        expect(container.querySelectorAll('tr').length).toBe(100)
+        list = null
+        rows([])
+        expect(container.querySelectorAll('tr').length).toBe(0)
+        await collect()
+        expect(refs.filter(r => r.deref() !== undefined).length).toBe(0)
     })
 })

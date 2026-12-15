@@ -614,12 +614,14 @@ export function computed(fn) {
  * row's key one at a time, and deleting each from the map was most of the selector's share
  * of a clear. The selector drops idle keys together later (sweepKeys). A key read again
  * before then is reused; the selector keeps writing its value meanwhile, so it is current.
+ * When the last key in use goes idle (a list was cleared), the map is dropped at once, so a
+ * cleared list leaves no keys behind until the selector is used again.
  */
 class SelectorKeyNode extends SignalNode {
     constructor(value, key, keys) {
         super(value)
         this._key = key
-        this._keys = keys     // the selector's { map, idle } it is counted in; null once dropped
+        this._keys = keys     // the selector's { map, idle, holder } it is counted in; null once dropped
         this._idle = false
     }
 
@@ -635,7 +637,12 @@ class SelectorKeyNode extends SignalNode {
         super._unsubscribe(link)
         if (this._targets === null && !this._idle) {
             this._idle = true
-            if (this._keys !== null) this._keys.idle++
+            const keys = this._keys
+            // Every key idle: replace the selector's map whole (O(1)). The nodes of the old map
+            // keep counting in the old `keys`, which nothing reads any more.
+            if (keys !== null && ++keys.idle === keys.map.size && keys.holder.keys === keys) {
+                keys.holder.keys = newSelectorKeys(keys.holder)
+            }
         }
     }
 }
@@ -646,9 +653,13 @@ class SelectorKeyNode extends SignalNode {
  * cleared), the map is replaced whole instead of emptied key by key; its nodes still count
  * themselves in the old `keys`, which nothing reads any more.
  */
+function newSelectorKeys(holder) {
+    return { map: new Map(), idle: 0, holder }
+}
+
 function sweepKeys(keys) {
     if (keys.idle === 0 || keys.idle * 2 < keys.map.size) return keys
-    if (keys.idle === keys.map.size) return { map: new Map(), idle: 0 }
+    if (keys.idle === keys.map.size) return newSelectorKeys(keys.holder)
     for (const [key, node] of keys.map) {
         if (node._idle) {
             keys.map.delete(key)
@@ -668,8 +679,10 @@ function sweepKeys(keys) {
  * With a custom `equals`, every key in use is checked on each change.
  */
 export function selector(source, equals = Object.is) {
-    // map: key -> SelectorKeyNode; idle: how many of them have no reader (see sweepKeys).
-    let keys = { map: new Map(), idle: 0 }
+    // holder.keys.map: key -> SelectorKeyNode; .idle: how many of them have no reader (see
+    // sweepKeys). The holder lets a key node replace the map when the last key goes idle.
+    const holder = { keys: null }
+    holder.keys = newSelectorKeys(holder)
     let current
     let initialized = false
 
@@ -683,7 +696,7 @@ export function selector(source, equals = Object.is) {
         const previous = current
         current = next
         if (Object.is(previous, next)) return
-        keys = sweepKeys(keys)
+        const keys = (holder.keys = sweepKeys(holder.keys))
         const nodes = keys.map
         if (equals === Object.is) {
             nodes.get(previous)?._write(false)
@@ -699,9 +712,9 @@ export function selector(source, equals = Object.is) {
         // A computed nobody subscribes to does not subscribe to its sources either; it depends
         // on the source itself, so no per-key node is left behind.
         if (!(evalContext._flags & TRACKING)) return !!equals(key, source())
-        let node = keys.map.get(key)
+        let node = holder.keys.map.get(key)
         if (node === undefined) {
-            keys = sweepKeys(keys)
+            const keys = (holder.keys = sweepKeys(holder.keys))
             node = new SelectorKeyNode(!!equals(key, current), key, keys)
             keys.map.set(key, node)
         }
@@ -710,7 +723,7 @@ export function selector(source, equals = Object.is) {
 
     isSelected.dispose = () => {
         stop()
-        keys = { map: new Map(), idle: 0 }
+        holder.keys = newSelectorKeys(holder)
     }
 
     return isSelected

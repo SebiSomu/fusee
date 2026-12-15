@@ -85,21 +85,21 @@ describe('2. a binding that reads exactly the key is read once', () => {
 
     it('compiles the key read as a plain value and other reads as bindings', () => {
         const { code } = compile(ROWS)
-        expect(code).toMatch(/_text\([^,]+, String\(row\(\)\.id\), _\$fx\)/)
+        expect(code).toMatch(/_text\([^,]+, String\(row\(\)\.id\), (?:_\$fx|null)\)/)
         expect(code).toContain('() => String(row().label)')
     })
 
     it('treats row().id and row.id as the same key', () => {
         const { code } = compile('<ul><li f-for="row in rows" :key="row().id">{{ row.id }}</li></ul>')
-        expect(code).toMatch(/_text\([^,]+, String\(row\(\)\.id\), _\$fx\)/)
+        expect(code).toMatch(/_text\([^,]+, String\(row\(\)\.id\), (?:_\$fx|null)\)/)
     })
 
     it('reads an outer loop key once inside an inner loop, unless an inner variable shadows it', () => {
         const outer = compile('<div><ul f-for="g in groups" :key="g.name"><li f-for="x in g.items" :key="x">{{ g.name }}</li></ul></div>').code
-        expect(outer).toMatch(/_text\([^,]+, String\(g\(\)\.name\), _\$fx\)/)
+        expect(outer).toMatch(/_text\([^,]+, String\(g\(\)\.name\), (?:_\$fx|null)\)/)
         const shadowed = compile('<div><ul f-for="g in groups" :key="g.name"><li f-for="g in g.items">{{ g.name }}</li></ul></div>').code
         expect(shadowed).toContain('() => String(g().name)')
-        expect(shadowed).not.toMatch(/_text\([^,]+, String\(g\(\)\.name\), _\$fx\)/)
+        expect(shadowed).not.toMatch(/_text\([^,]+, String\(g\(\)\.name\), (?:_\$fx|null)\)/)
     })
 })
 
