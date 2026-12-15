@@ -6,9 +6,10 @@ import { h, hText, mount } from '../core/h.js'
 // lazy owner sets, shared _clearSubscribers, single-subscriber notify, microEffect bindings.
 
 describe('effect() with lazily created owner sets', () => {
-    // Current semantics: an effect's onCleanup callbacks and nested effects are released when
-    // the effect is disposed, not when it re-runs. (Re-run cleanup is a separate, open issue.)
-    it('runs onCleanup callbacks when the effect is disposed', () => {
+    // An effect's onCleanup callbacks and nested effects belong to the run that created them:
+    // they are released before the next run, and when the effect is disposed (see
+    // effect-rerun-cleanup.test.js).
+    it('runs onCleanup callbacks before a re-run and when the effect is disposed', () => {
         const n = signal(0)
         const log = []
         const stop = effect(() => {
@@ -16,7 +17,7 @@ describe('effect() with lazily created owner sets', () => {
             onCleanup(() => log.push(`cleanup ${v}`))
         })
         n(1)
-        expect(log).toEqual([])
+        expect(log).toEqual(['cleanup 0'])
         stop()
         expect(log).toEqual(['cleanup 0', 'cleanup 1'])
     })

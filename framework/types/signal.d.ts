@@ -122,6 +122,11 @@ export declare function watch<T extends any[]>(
     options?: WatchOptions
 ): () => void
 export declare function inspect(...args: any[]): (() => void) | void
+/**
+ * Registers `fn` with the running effect (or the row, branch or watch callback being rendered).
+ * It runs before that effect's next run and when the effect is disposed; effects created in a
+ * run are disposed at the same points.
+ */
 export declare function onCleanup(fn: () => void): void
 
 export function resource<T, R = any>(

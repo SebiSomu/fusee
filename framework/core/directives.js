@@ -1,4 +1,4 @@
-import { signal, effect, batch, disposeEffect } from './signal.js'
+import { signal, effect, batch, disposeEffect, renderInRoot, disposeRoot } from './signal.js'
 import { evaluateExpression, prepareExpression, loopVar } from './evaluator.js'
 import { compileNode } from './compiler.js'
 import { reconcileArrays } from './reconcile.js'
@@ -84,6 +84,18 @@ export function processCustomDirectives(el, context, effects) {
  * what the template's plan says this node needs (see template-plan.js); the default tries
  * every directive, as before.
  */
+/**
+ * Compiles a row, branch or dynamic component under its own owner, as compiled templates do
+ * (h.js: hFor, hIf): the effects and onCleanup callbacks it creates belong to it, not to the
+ * f-for, f-if or f-is effect it is created in, which disposes what it owns each time it
+ * re-runs. The owner is disposed with the rest of `effects`.
+ */
+function compileOwned(node, context, components, effects, plan) {
+    const holder = { root: null }
+    renderInRoot(() => compileNode(node, context, components, effects, plan), holder)
+    if (holder.root !== null) effects.push(() => disposeRoot(holder.root))
+}
+
 export function processDirectives(root, context, components, effects, flags = NEEDS_ALL) {
     if ((flags & NEEDS_FOR) && processFor(root, context, components, effects)) return true
     if ((flags & NEEDS_IF) && processIf(root, context, components, effects)) return true
@@ -229,6 +241,8 @@ export function processFor(el, context, components, effects) {
             }
             newItemsWithKeys[index] = { item, key, index }
         }
+        // The scope outlives this run: drop the last item, so a cleared list keeps none of it.
+        if (keyScope !== null) keyScope[itemName] = undefined
 
         const parentNode = anchor.parentNode
 
@@ -246,7 +260,7 @@ export function processFor(el, context, components, effects) {
 
                 const clone = templateNode.cloneNode(true)
                 const childEffects = []
-                if (rowPlan !== null) compileNode(clone, itemContext, components, childEffects, rowPlan)
+                if (rowPlan !== null) compileOwned(clone, itemContext, components, childEffects, rowPlan)
 
                 return { node: clone, effects: childEffects, context: itemContext, key: newItem.key }
             },
@@ -358,7 +372,7 @@ export function processIf(el, context, components, effects) {
 
             if (nextIndex !== -1) {
                 activeNode = templates[nextIndex].template.cloneNode(true)
-                compileNode(activeNode, context, components, activeCleanup)
+                compileOwned(activeNode, context, components, activeCleanup)
                 anchor.parentNode.insertBefore(activeNode, anchor.nextSibling)
             }
             activeIndex = nextIndex
@@ -445,7 +459,7 @@ export function processIs(el, context, components, effects) {
             const childCleanup = []
             const dynamicComponents = { ...components, [tempName]: ComponentFn }
 
-            compileNode(compEl, context, dynamicComponents, childCleanup)
+            compileOwned(compEl, context, dynamicComponents, childCleanup)
 
             entry = { node: compEl, cleanup: childCleanup }
             cache.set(rawValue, entry)

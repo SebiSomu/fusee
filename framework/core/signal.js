@@ -341,18 +341,31 @@ class EffectNode {
         const prevOwner = currentOwner
         // No sources yet (a first run): nothing to mark as unread, and nothing to drop after.
         const fresh = this._sources === null
+        let prepared = false
         this._flags = (this._flags | RUNNING) & ~SELF_WRITE
         batchDepth++
-        if (!fresh) prepareSources(this)
-        evalContext = this
-        if (this._flags & OWNER) currentOwner = this
         try {
+            // What the last run created goes before this one: its nested effects are disposed
+            // and its onCleanup callbacks run, untracked and outside any owner. Only effects
+            // own (see OWNER), and most have nothing here, so this is two null checks.
+            if (this._children !== null || this._cleanups !== null) {
+                evalContext = null
+                currentOwner = null
+                disposeOwned(this)
+            }
+            if (!fresh) {
+                prepareSources(this)
+                prepared = true
+            }
+            evalContext = this
+            if (this._flags & OWNER) currentOwner = this
             this._fn()
         } finally {
             evalContext = prevContext
             currentOwner = prevOwner
+            // A cleanup that threw left the sources untouched: the effect keeps them.
             if (fresh) settleNewSources(this)
-            else cleanupSources(this)
+            else if (prepared) cleanupSources(this)
             this._flags &= ~RUNNING
             if (this._flags & DISPOSED) {
                 unlinkSources(this)
@@ -391,16 +404,29 @@ class BindingNode extends EffectNode {
     }
 }
 
-/** Disposes the effects created under an owner, then runs its onCleanup callbacks. */
+/**
+ * Disposes the effects created under an owner, then runs its onCleanup callbacks. Both sets
+ * are taken off the owner first, so a callback that throws cannot leave entries to be run a
+ * second time; every entry still runs, and the first error is rethrown at the end.
+ */
 function disposeOwned(owner) {
-    if (owner._children !== null) {
-        for (const child of owner._children) child()
-        owner._children.clear()
+    const children = owner._children
+    const cleanups = owner._cleanups
+    owner._children = null
+    owner._cleanups = null
+    let error
+    let hasError = false
+    if (children !== null) {
+        for (const child of children) {
+            try { child() } catch (e) { if (!hasError) { hasError = true; error = e } }
+        }
     }
-    if (owner._cleanups !== null) {
-        for (const fn of owner._cleanups) fn()
-        owner._cleanups.clear()
+    if (cleanups !== null) {
+        for (const fn of cleanups) {
+            try { fn() } catch (e) { if (!hasError) { hasError = true; error = e } }
+        }
     }
+    if (hasError) throw error
 }
 
 /**
@@ -541,10 +567,18 @@ export function signal(initialValue) {
 /** Creates an immediately-running tracked computation and returns its disposer. */
 export function effect(fn) {
     const node = new EffectNode(fn, OWNER)
-    const dispose = () => node._dispose()
+    const owner = currentOwner
+    // A nested effect stopped on its own leaves its owner's set, so an owner that lives long
+    // does not keep every effect ever stopped under it.
+    const dispose = owner === null
+        ? () => node._dispose()
+        : () => {
+            node._dispose()
+            if (owner._children !== null) owner._children.delete(dispose)
+        }
 
     if (onEffectCreated) onEffectCreated(dispose)
-    if (currentOwner) (currentOwner._children ??= new Set()).add(dispose)
+    if (owner !== null) (owner._children ??= new Set()).add(dispose)
 
     node._run()
     return dispose
@@ -803,6 +837,15 @@ export function watch(source, callback, options = {}) {
     let initialized = false
     let oldValue
     const cleanupRef = { fn: null }
+    // Effects and onCleanup callbacks the callback creates belong to that call: they go before
+    // the next call and when the watcher stops. Not to the watcher's effect, which also re-runs
+    // when its source changes to an equal value and the callback is not called.
+    const callbackOwner = { root: null }
+    const runCallback = (newValue, previousValue) => {
+        disposeRoot(callbackOwner.root)
+        callbackOwner.root = null
+        renderInRoot(() => callback(newValue, previousValue, onCleanup), callbackOwner)
+    }
 
     const onCleanup = (fn) => {
         if (typeof fn !== 'function') {
@@ -818,9 +861,7 @@ export function watch(source, callback, options = {}) {
         if (!initialized) {
             initialized = true
             oldValue = cloneWatchValue(newValue, isMultiSource)
-            if (immediate) {
-                untrack(() => callback(newValue, undefined, onCleanup))
-            }
+            if (immediate) runCallback(newValue, undefined)
             return
         }
 
@@ -832,12 +873,14 @@ export function watch(source, callback, options = {}) {
         oldValue = cloneWatchValue(newValue, isMultiSource)
 
         runWatchCleanup(cleanupRef)
-        untrack(() => callback(newValue, previousValue, onCleanup))
+        runCallback(newValue, previousValue)
     })
 
     return () => {
         stopEffect()
         runWatchCleanup(cleanupRef)
+        disposeRoot(callbackOwner.root)
+        callbackOwner.root = null
     }
 }
 
