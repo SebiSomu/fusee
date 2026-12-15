@@ -60,6 +60,9 @@ Fusée is a custom, high-performance fine-grained reactive JavaScript framework 
   the last list keeps its key (compiled `:key="row"` and `:key="row.id"`-style property paths).
   Swapping two rows of 10,000 computes 2 keys instead of 10,000. So, as for a binding that
   reads the key, a key field must not be changed in place: give the row a new object.
+- A `:class` binding writes the element's class only when the class it computes changes, and
+  a template element whose first class is empty is not touched at all. Classes added from
+  outside (`classList.add`) are therefore kept until the binding's own class changes.
 - Rows keep less memory per binding: a text or attribute binding keeps its state on its effect
   instead of in two closures, a binding that reads no signal (such as `{{ row.id }}` with
   `:key="row"`) is not kept at all, and a compiled row collects its effects in one array of the

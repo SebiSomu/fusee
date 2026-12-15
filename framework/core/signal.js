@@ -100,6 +100,23 @@ function cleanupSources(target) {
     target._sources = head
 }
 
+/**
+ * cleanupSources() for a target that had no sources when it started evaluating (an effect's
+ * first run, mostly): every link it holds was made by this evaluation and read, so none is
+ * dropped. It only puts each source's `_node` back and points `_sources` at the head.
+ */
+function settleNewSources(target) {
+    let link = target._sources
+    let head = null
+    while (link !== null) {
+        head = link
+        link._source._node = link._rollback
+        link._rollback = null
+        link = link._prevSource
+    }
+    target._sources = head
+}
+
 /** Removes every source link of a target that is not evaluating. */
 function unlinkSources(target) {
     for (let link = target._sources; link !== null; link = link._nextSource) {
@@ -322,9 +339,11 @@ class EffectNode {
     _run() {
         const prevContext = evalContext
         const prevOwner = currentOwner
+        // No sources yet (a first run): nothing to mark as unread, and nothing to drop after.
+        const fresh = this._sources === null
         this._flags = (this._flags | RUNNING) & ~SELF_WRITE
         batchDepth++
-        prepareSources(this)
+        if (!fresh) prepareSources(this)
         evalContext = this
         if (this._flags & OWNER) currentOwner = this
         try {
@@ -332,7 +351,8 @@ class EffectNode {
         } finally {
             evalContext = prevContext
             currentOwner = prevOwner
-            cleanupSources(this)
+            if (fresh) settleNewSources(this)
+            else cleanupSources(this)
             this._flags &= ~RUNNING
             if (this._flags & DISPOSED) {
                 unlinkSources(this)

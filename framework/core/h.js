@@ -70,6 +70,19 @@ function runAttr() {
     _applyAttr(this._dom, this._arg, this._get())
 }
 
+// A class binding remembers the class it last wrote in `_arg` (as runText does for text) and
+// writes the DOM only when it changes. `_arg` starts as null when the element's class is not
+// known (h(), where a static class may have been set first), so the first run always writes,
+// or as '' when the element is known to have no class (a cloned template node bound by _attr):
+// then a first value of '' writes nothing.
+function runClass() {
+    const cls = _resolveClass(this._get())
+    if (cls === this._arg) return
+    if (cls) this._dom.className = cls
+    else this._dom.removeAttribute('class')
+    this._arg = cls
+}
+
 function runShow() {
     this._dom.style.display = this._get() ? '' : 'none'
 }
@@ -121,7 +134,11 @@ export function _text(node, value, effects) {
 
 /** Binds one attribute or property to a getter, as _applyProps does; returns it as _text does. */
 export function _attr(el, name, getter, effects) {
-    const binding = bindingEffect(runAttr, el, getter, name)
+    // The compiler only emits _attr for a name the template does not also set statically, so
+    // a cloned node has no class yet.
+    const binding = name === 'class'
+        ? bindingEffect(runClass, el, getter, '')
+        : bindingEffect(runAttr, el, getter, name)
     if (binding !== null && effects) effects.push(binding)
     return binding
 }
@@ -549,7 +566,9 @@ function _applyProps(el, props, effects) {
         }
 
         // Leaf binding: no owner, and its state on the node (see bindingEffect).
-        const binding = bindingEffect(runAttr, el, value, key)
+        const binding = key === 'class'
+            ? bindingEffect(runClass, el, value, null)
+            : bindingEffect(runAttr, el, value, key)
         if (binding !== null) effects.push(binding)
     }
 }
