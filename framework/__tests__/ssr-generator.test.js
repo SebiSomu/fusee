@@ -21,7 +21,7 @@ beforeEach(() => {
     clearSignalRegistry()
 })
 
-describe('compileSSR — real template through the full lexer/parser/transformer/ssr-generator pipeline', () => {
+describe('compileSSR — real template through the compiler (Rust/WASM)', () => {
     it('compiles a static + dynamic interpolation template and produces correctly anchored HTML', async () => {
         const source = `<div class="card"><h2>Hello, {{ name }}!</h2></div>`
         const { code } = compileSSR(source, { runtimePath: '../../framework/core/ssr.js' })
@@ -92,5 +92,26 @@ describe('compileSSR — real template through the full lexer/parser/transformer
 
         const snapshot = extractSignalRegistrySnapshot()
         expect(snapshot['counter-page']).toEqual([42])
+    })
+
+    // The JS SSR generator this used before rewrote expressions with regexes; it read these
+    // wrong. They now compile as on the client (PERFORMANCE_PLAN_2, correctness issue 5).
+    it('reads ternaries, template literals, class objects, arrow functions and row() as the client does', async () => {
+        const source = '<ul><li f-for="row in rows" :key="row().id" :class="{ on: row.on, off }" :title="`#${row.id}`">' +
+            "{{ row().on ? 'yes' : 'no' }}-{{ items.filter(x => x.done).length }}</li></ul>"
+        const { code } = compileSSR(source, { runtimePath: '../../framework/core/ssr.js' })
+        const { renderSSR } = await loadCompiled(code)
+        const html = await renderSSR({
+            rows: [{ id: 1, on: true }, { id: 2, on: false }],
+            off: true,
+            items: [{ done: true }, { done: false }],
+            x: 'not this one',
+        }, {})
+        const div = document.createElement('div')
+        div.innerHTML = html
+        const items = [...div.querySelectorAll('li')]
+        expect(items.map(li => li.className)).toEqual(['on off', 'off'])
+        expect(items.map(li => li.title)).toEqual(['#1', '#2'])
+        expect(items.map(li => li.textContent)).toEqual(['yes-1', 'no-1'])
     })
 })
