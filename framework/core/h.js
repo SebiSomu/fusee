@@ -208,14 +208,20 @@ export function hIf(branches) {
  * picks up a new item object. With `plainItems` (the compiler passes it for `:key="item"`,
  * where the key is the item itself) a row only ever shows one item: it gets the item as a
  * plain value and no signal is created.
+ * With `plainKey` (implied by `plainItems`; the compiler passes it for a key that is a
+ * property path of the item, such as `:key="row.id"`) `keyFn` takes the plain item, and its
+ * result depends on nothing but the item. So an item that is the same object as before keeps
+ * its key without a call: see _computeKeys().
  */
-export function hFor(sourceGetter, renderItem, keyFn, plainItems = false) {
+export function hFor(sourceGetter, renderItem, keyFn, plainItems = false, plainKey = plainItems) {
     const anchor  = document.createComment('f-for')
     const effects = []
 
     let entries = []
     let oldKeys  = []
     let oldList  = []
+    // Whether a key of the last list fell back to the row's position: those can't be reused.
+    let oldKeysByPosition = false
     let _keyEvalCurrent = null
     const keyEvaluatorGetter = () => _keyEvalCurrent
     keyEvaluatorGetter.isSignal = true
@@ -254,17 +260,19 @@ export function hFor(sourceGetter, renderItem, keyFn, plainItems = false) {
 
         if (!parent) return mounted.defer()
 
-        const newKeys = new Array(list.length)
-        for (let i = 0; i < list.length; i++) {
-            let key
-            if (plainItems) {
-                key = keyFn(list[i], i)
-            } else {
+        let newKeys
+        if (plainKey) {
+            const reuse = list !== oldList && !oldKeysByPosition
+            newKeys = _computeKeys(list, oldList, oldKeys, keyFn, reuse)
+            oldKeysByPosition = keysByPosition
+        } else {
+            newKeys = new Array(list.length)
+            for (let i = 0; i < list.length; i++) {
                 _keyEvalCurrent = list[i]
-                key = keyFn(keyEvaluatorGetter, i)
+                const key = keyFn(keyEvaluatorGetter, i)
+                // Loops without :key compile to a key of undefined; key them by position, as SSR does.
+                newKeys[i] = key === undefined ? i : key
             }
-            // Loops without :key compile to a key of undefined; key them by position, as SSR does.
-            newKeys[i] = key === undefined ? i : key
         }
 
         // Item signals are written while rows are matched; untracked so this list effect
@@ -293,6 +301,62 @@ export function hFor(sourceGetter, renderItem, keyFn, plainItems = false) {
         _getNodes: () => entries.map(e => e.fnode),
         _afterInsert: mounted.resume,
     }
+}
+
+/**
+ * The keys of a list whose key function takes the plain item and depends on nothing else.
+ * With `reuse`, an item that is the same object as in the last list keeps its key: the
+ * common start and end of the two lists (which covers removals, inserts and appends), and,
+ * between them, an item at the same position as before (which covers a swap or an update).
+ * A swap of two rows of 10,000 calls the key function twice instead of 10,000 times.
+ * `reuse` is false for an array changed in place (its old items are gone) and after a list
+ * where a key fell back to its position (that key would not move with its item); whether
+ * this list has such a key is left in `keysByPosition`.
+ * A key is read when its item enters the list: like a binding that reads the key, which is
+ * read once per row, it assumes an item's key fields are not changed in place.
+ */
+let keysByPosition = false
+
+function _computeKeys(list, oldList, oldKeys, keyFn, reuse) {
+    const newLen = list.length
+    const keys = new Array(newLen)
+    let byPosition = false
+    let start = 0
+    let end = newLen - 1
+
+    if (reuse) {
+        const oldLen = oldList.length
+        const min = newLen < oldLen ? newLen : oldLen
+        while (start < min && list[start] === oldList[start]) {
+            keys[start] = oldKeys[start]
+            start++
+        }
+        let oldEnd = oldLen - 1
+        while (end >= start && oldEnd >= start && list[end] === oldList[oldEnd]) {
+            keys[end] = oldKeys[oldEnd]
+            end--
+            oldEnd--
+        }
+        for (let i = start; i <= end; i++) {
+            const item = list[i]
+            if (i < oldLen && item === oldList[i]) {
+                keys[i] = oldKeys[i]
+                continue
+            }
+            const key = keyFn(item, i)
+            if (key === undefined) byPosition = true
+            keys[i] = key === undefined ? i : key
+        }
+    } else {
+        for (let i = 0; i < newLen; i++) {
+            const key = keyFn(list[i], i)
+            if (key === undefined) byPosition = true
+            keys[i] = key === undefined ? i : key
+        }
+    }
+
+    keysByPosition = byPosition
+    return keys
 }
 
 /**

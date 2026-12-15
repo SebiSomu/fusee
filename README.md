@@ -56,6 +56,10 @@ Fusée is a custom, high-performance fine-grained reactive JavaScript framework 
 
   `:key="row"` is the lightest. With `:key="row.id"` a row whose key stays the same picks up a
   new item object through its signal; with `:key="row"` a new object is a new row.
+- A list change computes the keys of new items only: an item that is the same object as in
+  the last list keeps its key (compiled `:key="row"` and `:key="row.id"`-style property paths).
+  Swapping two rows of 10,000 computes 2 keys instead of 10,000. So, as for a binding that
+  reads the key, a key field must not be changed in place: give the row a new object.
 - Rows keep less memory per binding: a text or attribute binding keeps its state on its effect
   instead of in two closures, a binding that reads no signal (such as `{{ row.id }}` with
   `:key="row"`) is not kept at all, and a compiled row collects its effects in one array of the

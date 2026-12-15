@@ -644,6 +644,13 @@ impl<'a> Generator<'a> {
             .unwrap_or_else(|| "undefined".to_string());
 
         let plain_items = key_expr.trim() == item && !calls_name(self.node_source(node), &item);
+        // A key that is a property path of the item (`row.id`, or `row` when the row calls
+        // `row()`) is passed as a function of the plain item: no accessor per key, and the
+        // runtime reuses the key of an item it has seen (hFor's plainKey).
+        let plain_key = !plain_items && key_binding.is_some() && {
+            let k = key_expr.trim();
+            is_dotted_identifier_path(k) && k.split('.').next() == Some(item.as_str())
+        };
 
         let mut scope = HashSet::new();
         scope.insert(item.clone());
@@ -667,7 +674,7 @@ impl<'a> Generator<'a> {
         };
         let item_param_str = format!("({})", item_param);
         let inner_js = self.gen_node(&inner_node, false);
-        let key_js = self.wrap_expr(&key_expr);
+        let key_js = if plain_key { key_expr.trim().to_string() } else { self.wrap_expr(&key_expr) };
 
         self.local_scopes.pop();
         self.item_scopes.pop();
@@ -681,7 +688,13 @@ impl<'a> Generator<'a> {
             inner_js,
             item_param_str,
             key_js,
-            if plain_items { ",\n        true" } else { "" }
+            if plain_items {
+                ",\n        true"
+            } else if plain_key {
+                ",\n        false,\n        true"
+            } else {
+                ""
+            }
         ))
     }
 
@@ -1293,6 +1306,37 @@ mod loop_tests {
     }
 
     #[test]
+    fn a_property_path_key_is_a_function_of_the_plain_item() {
+        let code = client(ROW, true);
+        assert!(code.contains("(row) => row.id,\n        false,\n        true"), "{code}");
+        // The row itself still reads the item through its accessor.
+        assert!(code.contains("String(row().id)"), "{code}");
+        let nested = client(r#"<ul><li f-for="(row, i) in rows" :key="row.meta.id">{{ i }}</li></ul>"#, true);
+        assert!(nested.contains("(row, i) => row.meta.id,\n        false,\n        true"), "{nested}");
+    }
+
+    #[test]
+    fn other_keys_keep_the_accessor_form() {
+        for (key, expected) in [
+            ("row().id", "(row, i) => row().id\n"),
+            ("'k' + row.id", "(row, i) => 'k' + row().id\n"),
+            ("i", "(row, i) => i\n"),
+        ] {
+            let code = client(&format!(r#"<ul><li f-for="(row, i) in rows" :key="{key}">x</li></ul>"#), true);
+            assert!(code.contains(expected), "{key}: {code}");
+            assert!(!code.contains("false,\n        true"), "{key}: {code}");
+        }
+        let unkeyed = client(r#"<ul><li f-for="row in rows">{{ row.id }}</li></ul>"#, true);
+        assert!(!unkeyed.contains("false,\n        true"), "{unkeyed}");
+    }
+
+    #[test]
+    fn identity_key_on_a_row_that_calls_the_accessor_is_a_plain_key() {
+        let code = client(r#"<ul><li f-for="tag in tags" :key="tag">{{ tag().name }}</li></ul>"#, true);
+        assert!(code.contains("(tag) => tag,\n        false,\n        true"), "{code}");
+    }
+
+    #[test]
     fn identity_key_passes_plain_items() {
         let code = client(r#"<ul><li f-for="tag in tags" :key="tag">{{ tag.name }}</li></ul>"#, true);
         assert!(code.contains("String(tag.name)"), "{code}");
@@ -1304,6 +1348,7 @@ mod loop_tests {
     fn identity_key_with_explicit_calls_keeps_the_accessor() {
         let code = client(r#"<ul><li f-for="tag in tags" :key="tag">{{ tag().name }}</li></ul>"#, true);
         assert!(code.contains("tag().name"), "{code}");
-        assert!(!code.contains(",\n        true"), "{code}");
+        // No plainItems: rows keep the accessor (the key alone is plain, see above).
+        assert!(!code.contains("(tag) => tag,\n        true"), "{code}");
     }
 }
