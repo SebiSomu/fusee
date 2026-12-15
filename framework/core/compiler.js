@@ -1,4 +1,4 @@
-import { effect, batch } from './signal.js'
+import { effect, batch, disposeEffect } from './signal.js'
 import { processDirectives } from './directives.js'
 import { parseSlots } from './component-core.js'
 import { resolveElementProperty } from './element-props.js'
@@ -213,8 +213,7 @@ export function compileNode(node, context, components, effects, plan = null) {
         if (!ownsContent) forEachChild(node, child => compileOnce(child, context, components, temporaryEffects))
 
         for (let i = temporaryEffects.length - 1; i >= 0; i--) {
-            const cleanup = temporaryEffects[i]
-            if (typeof cleanup === 'function') cleanup()
+            disposeEffect(temporaryEffects[i])
         }
         return
     }

@@ -1,4 +1,4 @@
-import { signal, effect, batch } from './signal.js'
+import { signal, effect, batch, disposeEffect } from './signal.js'
 import { evaluateExpression, prepareExpression, loopVar } from './evaluator.js'
 import { compileNode } from './compiler.js'
 import { reconcileArrays } from './reconcile.js'
@@ -259,7 +259,7 @@ export function processFor(el, context, components, effects) {
             if (!entry) continue
             for (let i = entry.effects.length - 1; i >= 0; i--) {
                 const cleanup = entry.effects[i]
-                if (typeof cleanup === 'function') cleanup()
+                disposeEffect(cleanup)
             }
         }
         oldRenderedNodes = []
@@ -336,7 +336,7 @@ export function processIf(el, context, components, effects) {
         if (nextIndex !== activeIndex) {
             for (let i = activeCleanup.length - 1; i >= 0; i--) {
                 const cleanup = activeCleanup[i]
-                if (typeof cleanup === 'function') cleanup()
+                disposeEffect(cleanup)
             }
             activeCleanup = []
             if (activeNode) {
@@ -356,7 +356,7 @@ export function processIf(el, context, components, effects) {
     effects.push(() => {
         for (let i = activeCleanup.length - 1; i >= 0; i--) {
             const cleanup = activeCleanup[i]
-            if (typeof cleanup === 'function') cleanup()
+            disposeEffect(cleanup)
         }
         activeCleanup = []
     })
@@ -395,7 +395,7 @@ export function processIs(el, context, components, effects) {
                 } else {
                     for (let i = activeCleanup.length - 1; i >= 0; i--) {
                         const cleanup = activeCleanup[i]
-                        if (typeof cleanup === 'function') cleanup()
+                        disposeEffect(cleanup)
                     }
                     currentEntry.node.remove()
                     cache.delete(activeKey)
@@ -447,7 +447,7 @@ export function processIs(el, context, components, effects) {
         for (const entry of cache.values()) {
             for (let i = entry.cleanup.length - 1; i >= 0; i--) {
                 const cleanup = entry.cleanup[i]
-                if (typeof cleanup === 'function') cleanup()
+                disposeEffect(cleanup)
             }
             entry.node.remove()
         }

@@ -354,6 +354,23 @@ class EffectNode {
     }
 }
 
+/**
+ * Framework internal (h.js): a leaf DOM binding (text, attribute, class, f-show, f-html).
+ * A microEffect() keeps its state in closures: the binding's function closes over its
+ * target, getter and last value, and the list that owns it holds `() => node._dispose()`,
+ * a second closure. Here the state lives on the node instead: `_fn` is one function shared
+ * by every binding of its kind, called as a method of the node (`this` is the binding), and
+ * the node itself is the handle an effects list holds (see disposeEffect()).
+ */
+class BindingNode extends EffectNode {
+    constructor(run, dom, get, arg) {
+        super(run, 0)
+        this._dom = dom
+        this._get = get
+        this._arg = arg
+    }
+}
+
 /** Disposes the effects created under an owner, then runs its onCleanup callbacks. */
 function disposeOwned(owner) {
     if (owner._children !== null) {
@@ -526,6 +543,32 @@ export function microEffect(fn) {
 
     node._run()
     return dispose
+}
+
+/**
+ * Framework internal (h.js): creates and runs a leaf binding (see BindingNode). `run` reads
+ * `this._dom`, `this._get` and `this._arg`. Returns the binding, which an effects list holds
+ * and disposeEffect() disposes, or null when its first run read no signal: nothing can run
+ * it again (a constant, or plain values only), so it is not kept.
+ */
+export function bindingEffect(run, dom, get, arg) {
+    const node = new BindingNode(run, dom, get, arg)
+    node._run()
+    if (node._sources === null) {
+        node._flags |= DISPOSED
+        return null
+    }
+    if (onEffectCreated) onEffectCreated(node)
+    return node
+}
+
+/**
+ * Disposes one entry of an effects list. Lists hold cleanup functions (effect(),
+ * microEffect(), event listeners, components) and leaf bindings from bindingEffect().
+ */
+export function disposeEffect(entry) {
+    if (typeof entry === 'function') entry()
+    else if (entry instanceof EffectNode) entry._dispose()
 }
 
 /** Creates a lazily recomputed, read-only signal derived from other signals. */

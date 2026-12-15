@@ -1,7 +1,7 @@
 // Component runtime without the string-template compiler, so components with a compiled
 // `render` (.fusee files, JSX) can leave it out of the bundle. component.js adds it back
 // for defineComponent().
-import { effect, setEffectHook, batch, getOwner } from './signal.js'
+import { effect, setEffectHook, batch, getOwner, disposeEffect } from './signal.js'
 import { NATIVE_SLOTS, insertFNode } from './h.js'
 import { attachContextResponder, resolveProvided, requestContext, findInstanceHost } from './context.js'
 
@@ -289,10 +289,7 @@ export function createComponentDefinition(options, templateMounter) {
         function unmount() {
             for (const hook of instance._unmountHooks) hook()
             const effects = instance._effects
-            for (let i = effects.length - 1; i >= 0; i--) {
-                const cleanup = effects[i]
-                if (typeof cleanup === 'function') cleanup()
-            }
+            for (let i = effects.length - 1; i >= 0; i--) disposeEffect(effects[i])
             instance._effects = []
             if (instance._detachContext) {
                 instance._detachContext()

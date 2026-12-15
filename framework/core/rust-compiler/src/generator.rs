@@ -260,11 +260,29 @@ impl<'a> Generator<'a> {
         for d in &decls {
             out.push_str(&format!("        {}\n", d));
         }
-        out.push_str("        const _$fx = []\n");
-        for o in &ops {
-            out.push_str(&format!("        {}\n", o));
+        // An operation makes at most one effect (EFFECT_SLOT) or pushes any number (_$fx:
+        // _bind, _insert). With only the first kind the effects are collected into one array
+        // literal of the exact size, instead of an array that grows by push (V8 reserves 17
+        // slots on the first push, for the two or three a row usually has).
+        if ops.iter().any(|o| o.contains("_$fx")) {
+            out.push_str("        const _$fx = []\n");
+            for o in &ops {
+                out.push_str(&format!("        {}\n", o.replace(EFFECT_SLOT, "_$fx")));
+            }
+            out.push_str("        return { node: _$r, effects: _$fx }\n    })()");
+        } else {
+            let mut names = Vec::new();
+            for o in &ops {
+                if o.contains(EFFECT_SLOT) {
+                    let name = format!("_$e{}", names.len() + 1);
+                    out.push_str(&format!("        const {} = {}\n", name, o.replace(EFFECT_SLOT, "null")));
+                    names.push(name);
+                } else {
+                    out.push_str(&format!("        {}\n", o));
+                }
+            }
+            out.push_str(&format!("        return {{ node: _$r, effects: [{}] }}\n    }})()", names.join(", ")));
         }
-        out.push_str("        return { node: _$r, effects: _$fx }\n    })()");
         Ok(out)
     }
 
@@ -320,7 +338,7 @@ impl<'a> Generator<'a> {
                     let key = if b.is_prop { format!("prop:{}", b.name) } else { b.name.clone() };
                     let expr = self.wrap_expr(&b.expression.content);
                     self.imports.add("_attr");
-                    ops.push(format!("_attr(\u{0}, {}, () => {}, _$fx)", json_string(&key), expr));
+                    ops.push(format!("_attr(\u{0}, {}, () => {}, {})", json_string(&key), expr, EFFECT_SLOT));
                 }
                 Prop::Binding(b) => pending.push(self.gen_binding_entry(b)),
                 Prop::Event(e) => pending.push(self.gen_event_entry(e)),
@@ -364,21 +382,22 @@ impl<'a> Generator<'a> {
                 if text_unsafe {
                     // Text directly in a table part would be moved out of the table by the parser.
                     self.imports.add("_text");
-                    Ok(TPart::Marker(vec![format!("_text(\u{0}, {}, _$fx)", json_string(&t.content))]))
+                    Ok(TPart::Marker(vec![format!("_text(\u{0}, {}, null)", json_string(&t.content))]))
                 } else {
                     Ok(TPart::Text(t.content.clone()))
                 }
             }
             Node::Interpolation(i) => {
                 self.imports.add("_text");
-                let value = if i.expression.is_static {
-                    format!("String({})", i.expression.content)
+                // A plain value makes no effect; a getter makes one.
+                let (value, effects) = if i.expression.is_static {
+                    (format!("String({})", i.expression.content), "null")
                 } else if let Some(key_js) = self.loop_key_read(&i.expression.content) {
-                    format!("String({})", key_js)
+                    (format!("String({})", key_js), "null")
                 } else {
-                    format!("() => String({})", self.wrap_expr(&i.expression.content))
+                    (format!("() => String({})", self.wrap_expr(&i.expression.content)), EFFECT_SLOT)
                 };
-                let op = format!("_text(\u{0}, {}, _$fx)", value);
+                let op = format!("_text(\u{0}, {}, {})", value, effects);
                 if single_interp_slot {
                     Ok(TPart::TextSlot(vec![op]))
                 } else {
@@ -800,6 +819,11 @@ fn collect_element_refs<'a>(node: &'a Node, out: &mut HashMap<NodeId, &'a Elemen
 }
 
 /// One node of a template being built: its HTML and the operations bound to it.
+/// Stands for the effects argument of an operation that makes at most one effect (_text,
+/// _attr). gen_template() turns it into `_$fx`, or into `null` with the operation's result
+/// collected into the row's effects array literal.
+const EFFECT_SLOT: &str = "\u{1}";
+
 enum TPart {
     Element {
         tag: String,
@@ -1218,14 +1242,45 @@ mod loop_tests {
     #[test]
     fn a_binding_reading_the_key_is_read_once() {
         let code = client(ROW, true);
-        assert!(code.contains("_text(_$n2, String(row().id), _$fx)"), "{code}");
+        assert!(code.contains("_text(_$n2, String(row().id), null)"), "{code}");
         assert!(code.contains("() => String(row().label)"), "{code}");
         let h = client(ROW, false);
         assert!(h.contains("hText(String(row().id))"), "{h}");
         // row().id written out matches row.id
         let explicit = client(r#"<ul><li f-for="row in rows" :key="row().id" :title="row.id">{{ row().id }}</li></ul>"#, true);
         assert!(explicit.contains(r#"_bind(_$r, { "title": row().id }, _$fx)"#), "{explicit}");
-        assert!(explicit.contains("String(row().id), _$fx)"), "{explicit}");
+        assert!(explicit.contains("String(row().id), null)"), "{explicit}");
+    }
+
+    #[test]
+    fn a_row_collects_its_effects_in_one_array_literal() {
+        // The benchmark row: one text and one attribute effect, a key read with none.
+        let code = client(
+            r#"<table><tbody><tr f-for="row in rows" :key="row.id" :class="sel() === row.id ? 'on' : ''"><td>{{ row.id }}</td><td>{{ row.label }}</td></tr></tbody></table>"#,
+            true,
+        );
+        assert!(code.contains("_text(_$n2, String(row().id), null)\n"), "{code}");
+        assert!(code.contains("const _$e1 = _text(_$n4, () => String(row().label), null)"), "{code}");
+        assert!(code.contains(r#"const _$e2 = _attr(_$r, "class", () => "#), "{code}");
+        assert!(code.contains("return { node: _$r, effects: [_$e1, _$e2] }"), "{code}");
+        // The row's parent inserts the list, which pushes: it keeps the growing array.
+        assert!(code.contains("const _$fx = []"), "{code}");
+        assert!(code.contains("_insert(_$n2, hFor("), "{code}");
+    }
+
+    #[test]
+    fn a_template_without_effects_has_an_empty_effects_literal() {
+        let code = client(r#"<div><span>{{ "a" }}</span></div>"#, true);
+        assert!(!code.contains("_$fx"), "{code}");
+        assert!(code.contains("effects: []"), "{code}");
+    }
+
+    #[test]
+    fn an_operation_that_pushes_keeps_the_growing_array() {
+        let code = client(r#"<div><p :title="t()" @click="go()">{{ n() }}</p></div>"#, true);
+        assert!(code.contains("const _$fx = []"), "{code}");
+        assert!(code.contains("() => String(_ctx.n()), _$fx)"), "{code}");
+        assert!(!code.contains("_$e1"), "{code}");
     }
 
     #[test]

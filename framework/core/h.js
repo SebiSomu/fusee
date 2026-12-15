@@ -1,4 +1,4 @@
-import { effect, batch, signal, microEffect, untrack, renderInRoot, disposeRoot } from '../core/signal.js'
+import { effect, batch, signal, untrack, renderInRoot, disposeRoot, bindingEffect, disposeEffect } from '../core/signal.js'
 import { createEventHandler, registerDelegatedEvent, isDelegatedEvent, needsHandlerState } from '../core/event-delegation.js'
 import { resolveElementProperty } from '../core/element-props.js'
 import { reconcileKeyed } from '../core/reconcile.js'
@@ -47,18 +47,35 @@ export function hText(value) {
         return { node: document.createTextNode(String(value ?? '')), effects: [] }
     }
 
-    // The node is created with its first value, and later runs write `data` only when the
-    // string changed: no empty node followed by a textContent write, no redundant writes.
-    let node = null
-    let current = ''
-    const cleanup = microEffect(() => {
-        const next = String(value() ?? '')
-        if (node === null) node = document.createTextNode(next)
-        else if (next !== current) node.data = next
-        current = next
-    })
+    // As _text() binds a template's placeholder: runs write `data` only when the string
+    // changed. A binding that read no signal is not kept (see bindingEffect).
+    const node = document.createTextNode('')
+    const binding = bindingEffect(runText, node, value, null)
+    return { node, effects: binding === null ? [] : [binding] }
+}
 
-    return { node, effects: [cleanup] }
+// --- Leaf bindings ---------------------------------------------------------------------
+// Each runs as a method of its binding node (see bindingEffect in signal.js): `this._dom` is
+// the DOM node, `this._get` the getter, `this._arg` the attribute name or the last text.
+
+function runText() {
+    const next = String(this._get() ?? '')
+    if (next !== this._arg) {
+        this._dom.data = next
+        this._arg = next
+    }
+}
+
+function runAttr() {
+    _applyAttr(this._dom, this._arg, this._get())
+}
+
+function runShow() {
+    this._dom.style.display = this._get() ? '' : 'none'
+}
+
+function runHtml() {
+    this._dom.innerHTML = String(this._get() ?? '')
 }
 
 // --- Template cloning (compiled templates) ---------------------------------------------
@@ -81,7 +98,12 @@ export function _template(html, importNode = false) {
     }
 }
 
-/** Binds a placeholder text node, or a `<!>` marker it replaces, to a value or getter (as hText). */
+/**
+ * Binds a placeholder text node, or a `<!>` marker it replaces, to a value or getter (as hText).
+ * Returns the binding (null for a value, or a getter that read no signal), and also pushes it
+ * to `effects` when a list is given: code compiled to collect a row's effects in one array
+ * literal passes null.
+ */
 export function _text(node, value, effects) {
     if (node.nodeType === 8) {
         const text = document.createTextNode('')
@@ -90,23 +112,18 @@ export function _text(node, value, effects) {
     }
     if (typeof value !== 'function') {
         node.data = String(value ?? '')
-        return
+        return null
     }
-    let current = null
-    effects.push(microEffect(() => {
-        const next = String(value() ?? '')
-        if (next !== current) {
-            node.data = next
-            current = next
-        }
-    }))
+    const binding = bindingEffect(runText, node, value, null)
+    if (binding !== null && effects) effects.push(binding)
+    return binding
 }
 
-/** Binds one attribute or property to a getter, as _applyProps does for a plain binding. */
+/** Binds one attribute or property to a getter, as _applyProps does; returns it as _text does. */
 export function _attr(el, name, getter, effects) {
-    effects.push(microEffect(() => {
-        _applyAttr(el, name, getter())
-    }))
+    const binding = bindingEffect(runAttr, el, getter, name)
+    if (binding !== null && effects) effects.push(binding)
+    return binding
 }
 
 /** Applies props (events, directives, attributes) exactly as h() does. */
@@ -426,18 +443,14 @@ function _applyProps(el, props, effects) {
         }
 
         if (key === 'f-show') {
-            const cleanup = microEffect(() => {
-                el.style.display = value() ? '' : 'none'
-            })
-            effects.push(cleanup)
+            const binding = bindingEffect(runShow, el, value, null)
+            if (binding !== null) effects.push(binding)
             continue
         }
 
         if (key === 'f-html') {
-            const cleanup = microEffect(() => {
-                el.innerHTML = String(value() ?? '')
-            })
-            effects.push(cleanup)
+            const binding = bindingEffect(runHtml, el, value, null)
+            if (binding !== null) effects.push(binding)
             continue
         }
 
@@ -466,13 +479,9 @@ function _applyProps(el, props, effects) {
             continue
         }
 
-        const attrName = key
-        const getter = value
-        // Leaf binding: microEffect has no owner, so it allocates one Set instead of three.
-        const cleanup = microEffect(() => {
-            _applyAttr(el, attrName, getter())
-        })
-        effects.push(cleanup)
+        // Leaf binding: no owner, and its state on the node (see bindingEffect).
+        const binding = bindingEffect(runAttr, el, value, key)
+        if (binding !== null) effects.push(binding)
     }
 }
 
@@ -558,11 +567,9 @@ function _mountChildren(parent, children, parentEffects) {
 }
 
 function _disposeEffects(fnode) {
-    if (!fnode.effects) return
-    for (let i = fnode.effects.length - 1; i >= 0; i--) {
-        const cleanup = fnode.effects[i]
-        if (typeof cleanup === 'function') cleanup()
-    }
+    const effects = fnode.effects
+    if (!effects) return
+    for (let i = effects.length - 1; i >= 0; i--) disposeEffect(effects[i])
 }
 
 function _unmountNodes(fnodes) {

@@ -46,6 +46,21 @@ Fusée is a custom, high-performance fine-grained reactive JavaScript framework 
 - `f-for` with `:key="row"` (the item itself as the key) passes each item as a plain value, with
   no per-row signal. It is the fastest form for lists of immutable items, where a changed row is
   a new object. Loops whose body calls `row()` keep the accessor form, so that code still works.
+- What each `:key` form costs per row, in compiled templates:
+
+  | Key | Per row | Use it when |
+  | --- | --- | --- |
+  | `:key="row"` | nothing extra: the item is a plain value | the same id never arrives as a new object (a changed row is a new item, or rows change through their own signals) |
+  | `:key="row.id"` | an item signal and its accessor, and the links of every binding that reads the item | the same id can arrive as a new object, and the row must show the new one |
+  | no `:key` | as `:key="row.id"`, keyed by position | the list is never reordered |
+
+  `:key="row"` is the lightest. With `:key="row.id"` a row whose key stays the same picks up a
+  new item object through its signal; with `:key="row"` a new object is a new row.
+- Rows keep less memory per binding: a text or attribute binding keeps its state on its effect
+  instead of in two closures, a binding that reads no signal (such as `{{ row.id }}` with
+  `:key="row"`) is not kept at all, and a compiled row collects its effects in one array of the
+  exact size. An fnode's `effects` may now hold effect nodes as well as cleanup functions:
+  dispose an entry with `disposeEffect()` from `fusee-framework/core/signal.js`.
 - Added `selector(source)`: `isSelected(key)` is true when the key equals the source's value, and
   each reader subscribes to its own key, so changing the selection re-runs only the old and the
   new row instead of every row. Import it explicitly (it is not auto-imported: `selector` is a

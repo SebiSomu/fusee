@@ -24,6 +24,7 @@
  * same object is not updated at all, so an unchanged row costs one comparison.
  * Returns the new entries, in the order of `newKeys`.
  */
+import { disposeEffect } from './signal.js'
 export function reconcileKeyed(parent, anchor, oldEntries, oldKeys, newKeys, items, ops, oldItems = null) {
     const oldLen = oldEntries.length
     const newLen = newKeys.length
@@ -203,7 +204,7 @@ export function longestIncreasingSubsequence(arr) {
 
 /** Disposes a row's effects in order, as the previous reconciler did. */
 function disposeEntry(entry) {
-    if (entry.effects) entry.effects.forEach(cleanup => typeof cleanup === 'function' && cleanup())
+    if (entry.effects) entry.effects.forEach(disposeEffect)
 }
 
 /**

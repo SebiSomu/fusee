@@ -155,3 +155,9 @@ export interface ResourceOptions<T = any> {
     staleTime?: number;
     fetchPriority?: AsyncPriority;
 }
+
+/**
+ * Disposes one entry of a framework node's `effects` list, which holds cleanup functions and
+ * leaf binding effects.
+ */
+export declare function disposeEffect(entry: (() => void) | object | null | undefined): void

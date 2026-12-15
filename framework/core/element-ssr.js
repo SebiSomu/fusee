@@ -1,4 +1,5 @@
 import * as ssrRuntime from './ssr.js'
+import { disposeEffect } from './signal.js'
 import { compile } from './compiler/main-compiler.js'
 import { getElementDefinition, createElementFactory, propFromAttribute, propToAttribute, resolveDefault } from './element.js'
 
@@ -106,10 +107,7 @@ export function runElementSetup(definition, propsView) {
         state: instance.state,
         instance,
         dispose() {
-            for (const cleanup of instance._effects.splice(0)) {
-                if (typeof cleanup === 'function') 
-                    cleanup()
-            }
+            for (const cleanup of instance._effects.splice(0)) disposeEffect(cleanup)
         }
     }
 }

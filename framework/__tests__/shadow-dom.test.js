@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest'
-import { signal } from '../core/signal.js'
+import { signal, disposeEffect } from '../core/signal.js'
 import { mountTemplate } from '../core/compiler.js'
 import { defineComponent } from '../core/component.js'
 import { h, hSlot, NATIVE_SLOTS } from '../core/h.js'
@@ -272,7 +272,7 @@ describe('property bindings on custom elements', () => {
     it('sets rich values as properties through h()', () => {
         const list = signal([1, 2, 3])
         const { node, effects } = h('fu-props-el', { items: () => list(), userData: { a: 1 } }, [])
-        cleanups.push(() => effects.forEach(fn => fn()))
+        cleanups.push(() => effects.forEach(disposeEffect))
 
         expect(node.items).toEqual([1, 2, 3])
         expect(node.userData).toEqual({ a: 1 })

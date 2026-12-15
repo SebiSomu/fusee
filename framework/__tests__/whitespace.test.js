@@ -3,7 +3,7 @@ import * as hRuntime from '../core/h.js'
 import * as ssrRuntime from '../core/ssr.js'
 import { compile } from '../core/compiler/main-compiler.js'
 import { mountTemplate as mountRuntimeTemplate, condenseWhitespace } from '../core/compiler.js'
-import { signal } from '../core/signal.js'
+import { signal, disposeEffect } from '../core/signal.js'
 
 // Issue 2, fixes 1 and 2: whitespace condensing in every render path, and hText creating its
 // node with the first value. The rule itself is unit-tested in Rust (transformer.rs).
@@ -187,7 +187,8 @@ describe('hText()', () => {
     it('stops updating after its effect is disposed', () => {
         const s = signal('a')
         const { node, effects } = hRuntime.hText(() => s())
-        effects.forEach(stop => stop())
+        // An fnode's effects hold cleanup functions and leaf bindings alike.
+        effects.forEach(disposeEffect)
         s('b')
         expect(node.data).toBe('a')
     })
