@@ -63,6 +63,8 @@ struct Generator<'a> {
     /// Per enclosing f-for (parallel to `local_scopes`): its key expression compiled, and the
     /// loop's own variable names. A binding that compiles to exactly that key is read once.
     loop_keys: Vec<Option<(String, Vec<String>)>>,
+    /// > 0 inside an f-once element: its values are read once, untracked (see `getter`).
+    once_depth: usize,
 }
 
 impl<'a> Generator<'a> {
@@ -79,7 +81,31 @@ impl<'a> Generator<'a> {
             template_decls: Vec::new(),
             no_template_depth: 0,
             loop_keys: Vec::new(),
+            once_depth: 0,
         }
+    }
+
+    /// A value getter for the runtime. Inside f-once the read is untracked, so the binding's
+    /// first run reads no signal: it renders the value once and is not kept (see
+    /// bindingEffect), and f-if conditions and f-for sources in it never change.
+    fn getter(&mut self, body: &str) -> String {
+        if self.once_depth > 0 {
+            self.imports.add("_untrack");
+            format!("() => _untrack(() => {})", body)
+        } else {
+            format!("() => {}", body)
+        }
+    }
+
+    /// An f-once element: built with h() (never hoisted, so it reads this render's values and
+    /// each render gets its own node), every value in it read once.
+    fn gen_once(&mut self, node: &ElementNode) -> Result<String, CompileError> {
+        self.once_depth += 1;
+        self.no_template_depth += 1;
+        let out = self.gen_element(node, false);
+        self.no_template_depth -= 1;
+        self.once_depth -= 1;
+        out
     }
 
     fn generate(&mut self, root: &RootNode) -> Result<String, CompileError> {
@@ -91,13 +117,8 @@ impl<'a> Generator<'a> {
         // A hoisted element is one DOM node shared by every render, so it can only appear in
         // one place at a time (a static subtree inside a loop showed up in the last row only).
         // With templates, static subtrees are part of the cloned HTML instead, one copy per
-        // instance; only f-once elements keep the hoisted path.
-        let hoisted: Vec<NodeId> = root
-            .hoisted
-            .iter()
-            .copied()
-            .filter(|id| !self.templates_enabled || id_to_node.get(id).map_or(false, |e| has_once(e)))
-            .collect();
+        // instance. f-once elements are never hoisted: they read the render's values.
+        let hoisted: Vec<NodeId> = if self.templates_enabled { Vec::new() } else { root.hoisted.clone() };
         for (idx, id) in hoisted.iter().enumerate() {
             let name = format!("_s{}", idx);
             self.hoisted_lookup.insert(*id, name.clone());
@@ -164,6 +185,7 @@ impl<'a> Generator<'a> {
         match node {
             Node::Text(t) => Ok(self.gen_text(t)),
             Node::Interpolation(i) => Ok(self.gen_interpolation(i)),
+            Node::Element(e) if has_once(e) => self.gen_once(e),
             Node::Element(e) => {
                 if !in_hoist && self.templates_enabled && self.no_template_depth == 0 && template_root_ok(e) {
                     self.gen_template(e)
@@ -195,11 +217,21 @@ impl<'a> Generator<'a> {
         } else if let Some(key_js) = self.loop_key_read(expr) {
             format!("hText(String({}))", key_js)
         } else {
-            format!("hText(() => String({}))", self.wrap_expr(expr))
+            let body = format!("String({})", self.wrap_expr(expr));
+            format!("hText({})", self.getter(&body))
         }
     }
 
     fn gen_element(&mut self, node: &ElementNode, in_hoist: bool) -> Result<String, CompileError> {
+        if let Some(children) = strip_leading_newline(node) {
+            let mut copy = node.clone();
+            copy.children = children;
+            return self.gen_element_inner(&copy, in_hoist);
+        }
+        self.gen_element_inner(node, in_hoist)
+    }
+
+    fn gen_element_inner(&mut self, node: &ElementNode, in_hoist: bool) -> Result<String, CompileError> {
         let tag = json_string(&node.tag);
         let props = self.gen_props(&node.props)?;
         // SVG and MathML need their namespace, which only the HTML parser would give them, so
@@ -354,17 +386,12 @@ impl<'a> Generator<'a> {
             self.imports.add("_bind");
         }
 
-        // The HTML parser drops one newline right after <pre>/<listing>; h() keeps it, so the
-        // template carries an extra one.
-        let leading_newline = matches!(tag.as_str(), "pre" | "listing")
-            && matches!(node.children.first(), Some(Node::Text(t)) if t.content.starts_with('\n'));
 
         Ok(TPart::Element {
             tag,
             attrs: static_attrs,
             children,
             ops,
-            leading_newline,
             custom: is_custom_element(node),
         })
     }
@@ -412,6 +439,10 @@ impl<'a> Generator<'a> {
                     let js = self.gen_for_node(child, for_dir)?;
                     return Ok(self.marker_insert(js));
                 }
+                if has_once(e) {
+                    let js = self.gen_once(e)?;
+                    return Ok(self.marker_insert(js));
+                }
                 if template_child_ok(e, parent_tag, ancestors) {
                     return self.build_template_part(e, ancestors);
                 }
@@ -453,12 +484,20 @@ impl<'a> Generator<'a> {
         self.imports.add("hIf");
         let mut branches = Vec::new();
         for branch in &node.branches {
+            // f-if on an f-once element is read once too, as in string templates.
+            let once = matches!(branch.node.as_ref(), Node::Element(e) if has_once(e));
             let cond = match &branch.condition {
-                Some(c) => self.wrap_expr(&c.content),
-                None => "true".to_string(),
+                Some(c) => {
+                    let body = self.wrap_expr(&c.content);
+                    if once { self.once_depth += 1; }
+                    let g = self.getter(&body);
+                    if once { self.once_depth -= 1; }
+                    g
+                }
+                None => "() => true".to_string(),
             };
             let node_str = self.gen_node(&branch.node, false)?;
-            branches.push(format!("[() => {}, () => [{}]]", cond, node_str));
+            branches.push(format!("[{}, () => [{}]]", cond, node_str));
         }
         Ok(format!("hIf([\n        {}\n    ])", branches.join(",\n        ")))
     }
@@ -497,10 +536,11 @@ impl<'a> Generator<'a> {
             return format!("{}: {}", json_string(&name), key_js);
         }
         let expr = self.wrap_expr(&prop.expression.content);
+        let value = self.getter(&expr);
         if prop.is_prop {
-            format!("{}: () => {}", json_string(&format!("prop:{}", prop.name)), expr)
+            format!("{}: {}", json_string(&format!("prop:{}", prop.name)), value)
         } else {
-            format!("{}: () => {}", json_string(&prop.name), expr)
+            format!("{}: {}", json_string(&prop.name), value)
         }
     }
 
@@ -532,7 +572,7 @@ impl<'a> Generator<'a> {
             "if" | "else-if" | "else" | "for" => {}
             "show" => {
                 let expr = self.wrap_expr(&dir.expression.as_ref().unwrap().content);
-                entries.push(format!("'f-show': () => {}", expr));
+                entries.push(format!("'f-show': {}", self.getter(&expr)));
             }
             "model" => {
                 let expr = dir.expression.as_ref().unwrap().content.clone();
@@ -544,7 +584,7 @@ impl<'a> Generator<'a> {
             }
             "html" => {
                 let expr = self.wrap_expr(&dir.expression.as_ref().unwrap().content);
-                entries.push(format!("'f-html': () => {}", expr));
+                entries.push(format!("'f-html': {}", self.getter(&expr)));
             }
             "ref" => {
                 let name = dir.expression.as_ref().unwrap().content.trim().to_string();
@@ -555,7 +595,10 @@ impl<'a> Generator<'a> {
             }
             other => {
                 let value = match &dir.expression {
-                    Some(e) => format!("() => {}", self.wrap_expr(&e.content)),
+                    Some(e) => {
+                        let expr = self.wrap_expr(&e.content);
+                        self.getter(&expr)
+                    }
                     None => "true".to_string(),
                 };
                 entries.push(format!("{}: {}", json_string(&format!("f-{}", other)), value));
@@ -580,7 +623,7 @@ impl<'a> Generator<'a> {
                 }
                 Prop::Binding(b) => {
                     let expr = self.wrap_expr(&b.expression.content);
-                    entries.push(format!("{}: () => {}", json_string(&b.name), expr));
+                    entries.push(format!("{}: {}", json_string(&b.name), self.getter(&expr)));
                 }
                 Prop::Event(e) => {
                     let handler_js = self.gen_handler_expr(&e.expression.content);
@@ -628,6 +671,11 @@ impl<'a> Generator<'a> {
         let item = for_arg.item.clone();
         let index = for_arg.index.clone();
         let source_js = self.wrap_expr(&for_arg.source);
+        // f-for on an f-once element: the list is read once too, as in string templates.
+        let once = matches!(node, Node::Element(e) if has_once(e));
+        if once { self.once_depth += 1; }
+        let source_js = self.getter(&source_js);
+        if once { self.once_depth -= 1; }
 
         let props = node.props().cloned().unwrap_or_default();
         // `f-virtual="<row height>"` renders only the rows in view (hVirtualFor). Its value is
@@ -692,7 +740,7 @@ impl<'a> Generator<'a> {
 
         if let Some(height_js) = virtual_height_js {
             return Ok(format!(
-                "hVirtualFor(\n        () => {},\n        {} => {},\n        {} => {},\n        {{ plainItems: {}, plainKey: {}, itemHeight: () => ({}) }}\n    )",
+                "hVirtualFor(\n        {},\n        {} => {},\n        {} => {},\n        {{ plainItems: {}, plainKey: {}, itemHeight: () => ({}) }}\n    )",
                 source_js,
                 item_param_str,
                 inner_js,
@@ -705,7 +753,7 @@ impl<'a> Generator<'a> {
         }
 
         Ok(format!(
-            "hFor(\n        () => {},\n        {} => {},\n        {} => {}{}\n    )",
+            "hFor(\n        {},\n        {} => {},\n        {} => {}{}\n    )",
             source_js,
             item_param_str,
             inner_js,
@@ -866,7 +914,6 @@ enum TPart {
         attrs: String,
         children: Vec<TPart>,
         ops: Vec<String>,
-        leading_newline: bool,
         custom: bool,
     },
     /// Static text, written into the HTML.
@@ -888,7 +935,7 @@ impl TPart {
 
     fn write_html(&self, out: &mut String, uses_custom: &mut bool) {
         match self {
-            TPart::Element { tag, attrs, children, leading_newline, custom, .. } => {
+            TPart::Element { tag, attrs, children, custom, .. } => {
                 if *custom {
                     *uses_custom = true;
                 }
@@ -899,9 +946,8 @@ impl TPart {
                 if VOID_ELEMENTS.contains(tag.as_str()) {
                     return;
                 }
-                if *leading_newline {
-                    out.push('\n');
-                }
+                // A newline right after <pre>, <listing> or <textarea> is dropped by the parser
+                // here, as in SSR output and string templates (see strip_leading_newline).
                 for c in children {
                     c.write_html(out, uses_custom);
                 }
@@ -1024,6 +1070,28 @@ fn calls_name(source: &str, name: &str) -> bool {
         from = end;
     }
     false
+}
+
+/// The HTML parser drops one newline right after the start tag of <pre>, <listing> and
+/// <textarea>, so SSR output and string templates never show it. h() builds text nodes
+/// directly, so for the same result the compiled client drops it from the source: returns the
+/// children without it, or None when there is none to drop.
+fn strip_leading_newline(node: &ElementNode) -> Option<Vec<Node>> {
+    if !matches!(node.tag.to_ascii_lowercase().as_str(), "pre" | "listing" | "textarea") {
+        return None;
+    }
+    let Some(Node::Text(first)) = node.children.first() else { return None };
+    let rest = first
+        .content
+        .strip_prefix("\r\n")
+        .or_else(|| first.content.strip_prefix('\n'))?;
+    let mut children = node.children.clone();
+    if rest.is_empty() {
+        children.remove(0);
+    } else if let Node::Text(t) = &mut children[0] {
+        t.content = rest.to_string();
+    }
+    Some(children)
 }
 
 fn has_once(node: &ElementNode) -> bool {
@@ -1398,5 +1466,61 @@ mod loop_tests {
         assert!(code.contains("tag().name"), "{code}");
         // No plainItems: rows keep the accessor (the key alone is plain, see above).
         assert!(!code.contains("(tag) => tag,\n        true"), "{code}");
+    }
+
+    #[test]
+    fn f_once_reads_values_once_and_is_never_hoisted() {
+        let src = r#"<div><p f-once :title="t()" @click="hit">{{ count() }}</p></div>"#;
+        for templates in [true, false] {
+            let code = client(src, templates);
+            // Nothing at module scope reads _ctx (that threw when the module loaded).
+            let module_scope = code.split("export function render").next().unwrap();
+            assert!(!module_scope.contains("_ctx"), "{code}");
+            assert!(code.contains("hText(() => _untrack(() => String(_ctx.count())))"), "{code}");
+            assert!(code.contains(r#""title": () => _untrack(() => _ctx.t())"#), "{code}");
+            assert!(code.contains(r#""@click": { handler: _ctx.hit"#), "{code}");
+            assert!(code.contains("_untrack"), "{code}");
+            assert!(code.lines().next().unwrap().contains("_untrack"), "{code}");
+        }
+    }
+
+    #[test]
+    fn f_once_freezes_f_if_and_f_for_on_its_element_and_nothing_outside() {
+        let src = r#"<div><b f-once f-if="show()">{{ a() }}</b><i f-for="r in rows" :key="r.id" f-once>{{ r.name }}</i><u>{{ live() }}</u></div>"#;
+        for templates in [true, false] {
+            let code = client(src, templates);
+            assert!(code.contains("[() => _untrack(() => _ctx.show()), "), "{code}");
+            assert!(code.contains("() => _untrack(() => (typeof _ctx.rows === 'function'"), "{code}");
+            assert!(code.contains("_untrack(() => String(r().name))"), "{code}");
+            assert!(code.contains("() => String(_ctx.live())"), "{code}");
+            assert!(!code.contains("_untrack(() => String(_ctx.live()))"), "{code}");
+        }
+    }
+
+    #[test]
+    fn f_once_ssr_renders_its_values() {
+        let code = ssr(r#"<div><p f-once>{{ count() }}</p></div>"#);
+        assert!(code.contains("_ctx.count()"), "{code}");
+    }
+
+    #[test]
+    fn a_leading_newline_in_pre_listing_and_textarea_is_dropped_as_the_html_parser_does() {
+        let src = "<div><pre>\nline1\n  line2</pre><textarea>\r\nhi</textarea><pre>\n\ntwo</pre><listing>\nl</listing><pre>\n</pre><pre>keep\n</pre></div>";
+        let h = client(src, false);
+        assert!(h.contains(r#"h("pre", {}, [hText("line1\n  line2")]"#), "{h}");
+        assert!(h.contains(r#"h("textarea", {}, [hText("hi")]"#), "{h}");
+        assert!(h.contains(r#"h("pre", {}, [hText("\ntwo")]"#), "{h}");
+        assert!(h.contains(r#"h("listing", {}, [hText("l")]"#), "{h}");
+        assert!(h.contains(r#"h("pre", {}, []"#), "{h}");
+        assert!(h.contains(r#"h("pre", {}, [hText("keep\n")]"#), "{h}");
+        // Templates write the source as is: the parser drops the newline, as for SSR output.
+        let t = client(src, true);
+        assert!(t.contains(r#"<pre>\nline1\n  line2</pre>"#), "{t}");
+        assert!(t.contains(r#"<pre>\n\ntwo</pre>"#), "{t}");
+        assert!(t.contains(r#"<listing>\nl</listing>"#), "{t}");
+        assert!(t.contains(r#"h("textarea", {}, [hText("hi")]"#), "{t}");
+        // SSR output keeps the source newline, which the browser drops.
+        let s = ssr(src);
+        assert!(s.contains(r#""\nline1\n  line2""#), "{s}");
     }
 }

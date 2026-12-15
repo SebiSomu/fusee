@@ -95,14 +95,34 @@ describe('whitespace condensing: same nodes on every render path', () => {
         expect(shape(renderRuntime(template, ctx()))).toBe(expected)
     })
 
-    it('documents a pre-existing difference: a newline right after <pre> survives only on the compiled path', async () => {
-        // HTML parsing drops one newline right after <pre> (SSR output and string templates
-        // are parsed as HTML); the compiled client path builds the node directly and keeps it.
-        // Unrelated to whitespace condensing, which never touches <pre>.
-        const template = '<pre>\nx</pre>'
-        expect(shape(renderCompiled(template, ctx()))).toBe('<pre>["\\nx"]')
-        expect(shape(await renderSSR(template, ctx()))).toBe('<pre>["x"]')
-        expect(shape(renderRuntime(template, ctx()))).toBe('<pre>["x"]')
+    it('drops one newline right after <pre>, <listing> and <textarea> on every path, as HTML parsing does', async () => {
+        // SSR output and string templates are parsed as HTML, which drops it; the compiled
+        // client builds text nodes directly, so the compiler drops it from the source.
+        // Correctness issue 2 of PERFORMANCE_PLAN_2.
+        const cases = [
+            ['<pre>\nx</pre>', '<pre>["x"]'],
+            ['<pre>\n\nx</pre>', '<pre>["\\nx"]'],
+            ['<pre>x\n</pre>', '<pre>["x\\n"]'],
+            ['<listing>\nx</listing>', '<listing>["x"]'],
+            ['<div><textarea>\nx</textarea></div>', '<div>[<textarea>["x"]]'],
+        ]
+        for (const [template, expected] of cases) {
+            for (const templates of [true, false]) {
+                const container = document.createElement('div')
+                hRuntime.mount(loadModule(compile(template, { templates }).code, hRuntime, 'render'), ctx(), {}, container)
+                expect(shape(container), `${template}, templates: ${templates}`).toBe(expected)
+            }
+            expect(shape(await renderSSR(template, ctx())), `${template}, SSR`).toBe(expected)
+            expect(shape(renderRuntime(template, ctx())), `${template}, string template`).toBe(expected)
+        }
+    })
+
+    it('keeps a newline that comes from a value after <pre> on every path', async () => {
+        const template = '<pre>{{ text }}</pre>'
+        const c = () => ({ text: '\nx' })
+        expect(shape(renderCompiled(template, c()))).toBe('<pre>["\\nx"]')
+        expect(shape(await renderSSR(template, c()))).toBe('<pre>["\\nx"]')
+        expect(shape(renderRuntime(template, c()))).toBe('<pre>["\\nx"]')
     })
 
     it('emits no whitespace-only text in compiled client or SSR code', () => {

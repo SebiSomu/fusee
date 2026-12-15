@@ -1,4 +1,4 @@
-import { effect, batch, disposeEffect } from './signal.js'
+import { effect, batch, renderInRoot, disposeRoot } from './signal.js'
 import { processDirectives } from './directives.js'
 import { parseSlots } from './component-core.js'
 import { resolveElementProperty } from './element-props.js'
@@ -196,25 +196,40 @@ function parseComponentAttrs(propsStr) {
  * Compiles one node and its subtree. `plan` is the template's own plan for this node (see
  * template-plan.js), which says what it needs; without one, every step is tried, as before.
  */
+// > 0 while an f-once subtree is compiled (see compileNode).
+let onceDepth = 0
+
+/** Whether an f-once subtree is being compiled (directives.js, compileOwned). */
+export function isCompilingOnce() {
+    return onceDepth > 0
+}
+
 export function compileNode(node, context, components, effects, plan = null) {
     const flags = plan === null ? NEEDS_ALL : plan.flags
     if (flags === 0) return
 
     if (node.nodeType === 1 && (flags & NEEDS_ONCE) && node.hasAttribute('f-once')) {
         node.removeAttribute('f-once')
-        const temporaryEffects = []
-        const ownsContent = setsOwnContent(node)
-
-        processDirectives(node, context, components, temporaryEffects)
-        processBindingAttrs(node, context, temporaryEffects)
-        processMustaches(node, context, temporaryEffects)
-        bindComponents(node, components, context, temporaryEffects)
-
-        if (!ownsContent) forEachChild(node, child => compileOnce(child, context, components, temporaryEffects))
-
-        for (let i = temporaryEffects.length - 1; i >= 0; i--) {
-            disposeEffect(temporaryEffects[i])
+        // Rendered once: the effects it creates belong to their own owner, disposed right after
+        // they first ran, so nothing updates. Event listeners and component cleanups are not
+        // effects and stay in `effects` (disposing every cleanup also removed the listeners).
+        // Rows and branches inside get no owner of their own (compileOwned), so they go too.
+        const holder = { root: null }
+        onceDepth++
+        try {
+            renderInRoot(() => {
+                const ownsContent = setsOwnContent(node)
+                // A structural directive (f-for, f-if) replaced the element: nothing left here.
+                if (processDirectives(node, context, components, effects)) return
+                processBindingAttrs(node, context, effects)
+                processMustaches(node, context, effects)
+                bindComponents(node, components, context, effects)
+                if (!ownsContent) forEachChild(node, child => compileOnce(child, context, components, effects))
+            }, holder)
+        } finally {
+            onceDepth--
         }
+        disposeRoot(holder.root)
         return
     }
 

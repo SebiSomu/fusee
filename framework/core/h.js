@@ -3,7 +3,7 @@ import { createEventHandler, registerDelegatedEvent, isDelegatedEvent, needsHand
 import { resolveElementProperty } from '../core/element-props.js'
 import { reconcileKeyed } from '../core/reconcile.js'
 
-export { effect as _effect, batch as _batch }
+export { effect as _effect, batch as _batch, untrack as _untrack }
 
 /** Reports whether a function should be evaluated as a plain getter. */
 function isGetter(v) {

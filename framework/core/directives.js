@@ -1,6 +1,6 @@
 import { signal, effect, batch, disposeEffect, renderInRoot, disposeRoot } from './signal.js'
 import { evaluateExpression, prepareExpression, loopVar } from './evaluator.js'
-import { compileNode } from './compiler.js'
+import { compileNode, isCompilingOnce } from './compiler.js'
 import { reconcileArrays } from './reconcile.js'
 import { registerDelegatedEvent, createEventHandler, isDelegatedEvent, needsHandlerState } from './event-delegation.js'
 import { currentRoute, navigate } from '../router/router.js'
@@ -91,6 +91,8 @@ export function processCustomDirectives(el, context, effects) {
  * re-runs. The owner is disposed with the rest of `effects`.
  */
 function compileOwned(node, context, components, effects, plan) {
+    // Inside f-once everything belongs to the f-once owner, which is disposed after one run.
+    if (isCompilingOnce()) return compileNode(node, context, components, effects, plan)
     const holder = { root: null }
     renderInRoot(() => compileNode(node, context, components, effects, plan), holder)
     if (holder.root !== null) effects.push(() => disposeRoot(holder.root))

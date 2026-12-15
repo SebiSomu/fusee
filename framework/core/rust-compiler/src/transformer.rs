@@ -66,17 +66,8 @@ fn mark_static_pass(node: &mut Node, ctx: &mut TransformCtx) -> bool {
         }
 
         Node::Element(e) => {
-            let has_once = e
-                .props
-                .iter()
-                .any(|p| matches!(p, Prop::Directive(d) if d.name == "once"));
-            if has_once {
-                e.is_static = true;
-                e.hoisted = true;
-                ctx.hoisted.push(e.id);
-                return true;
-            }
-
+            // f-once is a directive, so its element is not static either: it reads the
+            // render's values once (generator.rs, gen_once), and is never hoisted.
             let has_dynamic = e.props.iter().any(|p| {
                 matches!(p, Prop::Directive(_) | Prop::Binding(_) | Prop::Event(_))
             });
@@ -172,7 +163,7 @@ fn walk_and_chain(node: &mut Node, ctx: &mut TransformCtx) {
 // - whitespace-only text is dropped when it is the first or last child, or when it sits
 //   between two elements and contains a newline; otherwise it becomes a single space;
 // - other text has each whitespace run collapsed to one space;
-// - <pre>, <textarea>, <script> and <style> are left exactly as written.
+// - <pre>, <listing>, <textarea>, <script> and <style> are left exactly as written.
 // HTML whitespace only: a non-breaking space is content and is never touched.
 
 fn is_html_whitespace(c: char) -> bool {
@@ -180,7 +171,7 @@ fn is_html_whitespace(c: char) -> bool {
 }
 
 fn keeps_whitespace(tag: &str) -> bool {
-    matches!(tag.to_ascii_lowercase().as_str(), "pre" | "textarea" | "script" | "style")
+    matches!(tag.to_ascii_lowercase().as_str(), "pre" | "listing" | "textarea" | "script" | "style")
 }
 
 /// Element-like nodes: whitespace between two of them that contains a newline is dropped.
