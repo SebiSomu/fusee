@@ -588,18 +588,55 @@ export function computed(fn) {
     return accessor
 }
 
-/** A per-key node of selector(): removes itself from its selector once nothing reads it. */
+/**
+ * A per-key node of selector(). When its last reader leaves, it is marked idle and stays in
+ * the selector's map instead of being deleted at once: clearing a list unsubscribes every
+ * row's key one at a time, and deleting each from the map was most of the selector's share
+ * of a clear. The selector drops idle keys together later (sweepKeys). A key read again
+ * before then is reused; the selector keeps writing its value meanwhile, so it is current.
+ */
 class SelectorKeyNode extends SignalNode {
-    constructor(value, key, nodes) {
+    constructor(value, key, keys) {
         super(value)
         this._key = key
-        this._nodes = nodes
+        this._keys = keys     // the selector's { map, idle } it is counted in; null once dropped
+        this._idle = false
+    }
+
+    _subscribe(link) {
+        if (this._idle) {
+            this._idle = false
+            if (this._keys !== null) this._keys.idle--
+        }
+        super._subscribe(link)
     }
 
     _unsubscribe(link) {
         super._unsubscribe(link)
-        if (this._targets === null) this._nodes.delete(this._key)
+        if (this._targets === null && !this._idle) {
+            this._idle = true
+            if (this._keys !== null) this._keys.idle++
+        }
     }
+}
+
+/**
+ * Drops a selector's idle keys, when at least half of its keys are idle, so the work is
+ * spread over the unsubscribes that made them idle. When every key is idle (a list was
+ * cleared), the map is replaced whole instead of emptied key by key; its nodes still count
+ * themselves in the old `keys`, which nothing reads any more.
+ */
+function sweepKeys(keys) {
+    if (keys.idle === 0 || keys.idle * 2 < keys.map.size) return keys
+    if (keys.idle === keys.map.size) return { map: new Map(), idle: 0 }
+    for (const [key, node] of keys.map) {
+        if (node._idle) {
+            keys.map.delete(key)
+            node._keys = null
+        }
+    }
+    keys.idle = 0
+    return keys
 }
 
 /**
@@ -611,7 +648,8 @@ class SelectorKeyNode extends SignalNode {
  * With a custom `equals`, every key in use is checked on each change.
  */
 export function selector(source, equals = Object.is) {
-    const nodes = new Map()
+    // map: key -> SelectorKeyNode; idle: how many of them have no reader (see sweepKeys).
+    let keys = { map: new Map(), idle: 0 }
     let current
     let initialized = false
 
@@ -625,6 +663,8 @@ export function selector(source, equals = Object.is) {
         const previous = current
         current = next
         if (Object.is(previous, next)) return
+        keys = sweepKeys(keys)
+        const nodes = keys.map
         if (equals === Object.is) {
             nodes.get(previous)?._write(false)
             nodes.get(next)?._write(true)
@@ -639,17 +679,18 @@ export function selector(source, equals = Object.is) {
         // A computed nobody subscribes to does not subscribe to its sources either; it depends
         // on the source itself, so no per-key node is left behind.
         if (!(evalContext._flags & TRACKING)) return !!equals(key, source())
-        let node = nodes.get(key)
+        let node = keys.map.get(key)
         if (node === undefined) {
-            node = new SelectorKeyNode(!!equals(key, current), key, nodes)
-            nodes.set(key, node)
+            keys = sweepKeys(keys)
+            node = new SelectorKeyNode(!!equals(key, current), key, keys)
+            keys.map.set(key, node)
         }
         return node._read()
     }
 
     isSelected.dispose = () => {
         stop()
-        nodes.clear()
+        keys = { map: new Map(), idle: 0 }
     }
 
     return isSelected

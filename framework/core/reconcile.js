@@ -1,3 +1,5 @@
+import { disposeEffect } from './signal.js'
+
 /**
  * Keyed list reconciliation shared by compiled templates (hFor), string templates
  * (directives.js processFor) and the public reconcile().
@@ -24,7 +26,6 @@
  * same object is not updated at all, so an unchanged row costs one comparison.
  * Returns the new entries, in the order of `newKeys`.
  */
-import { disposeEffect } from './signal.js'
 export function reconcileKeyed(parent, anchor, oldEntries, oldKeys, newKeys, items, ops, oldItems = null) {
     const oldLen = oldEntries.length
     const newLen = newKeys.length

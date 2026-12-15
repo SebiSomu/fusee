@@ -240,7 +240,7 @@ export function hFor(sourceGetter, renderItem, keyFn, plainItems = false) {
         update: (entry, item) => _setItem(entry, item),
         insert: (parent, entry, ref) => insertFNode(parent, entry.fnode, ref),
         remove: (entry) => {
-            _unmountNodes([entry.fnode])
+            _unmountNode(entry.fnode)
             disposeRoot(entry.root)
         },
         node: (entry) => entry.fnode.node,
@@ -301,21 +301,26 @@ export function hFor(sourceGetter, renderItem, keyFn, plainItems = false) {
  * whitespace, text) are put back in order.
  */
 function _clearRows(parent, rows) {
-    for (const row of rows) disposeRoot(row.root)
-    const fnodes = rows.map(e => e.fnode)
-    const rowsAreElements = fnodes.every(f => f.node.nodeType === 1)
+    // One pass over the rows disposes their owners and checks they are all elements, with no
+    // array of their fnodes to build first.
+    let rowsAreElements = true
+    for (let i = 0; i < rows.length; i++) {
+        const row = rows[i]
+        disposeRoot(row.root)
+        if (row.fnode.node.nodeType !== 1) rowsAreElements = false
+    }
 
-    if (rowsAreElements && parent.childElementCount === fnodes.length) {
+    if (rowsAreElements && parent.childElementCount === rows.length) {
         const kept = []
         for (let n = parent.firstChild; n; n = n.nextSibling) {
             if (n.nodeType !== 1) kept.push(n)
         }
-        for (const fnode of fnodes) _disposeEffects(fnode)
+        for (let i = 0; i < rows.length; i++) _disposeEffects(rows[i].fnode)
         parent.textContent = ''
         parent.append(...kept)
         return
     }
-    _unmountNodes(fnodes)
+    for (let i = 0; i < rows.length; i++) _unmountNode(rows[i].fnode)
 }
 
 /**
@@ -573,22 +578,24 @@ function _disposeEffects(fnode) {
 }
 
 function _unmountNodes(fnodes) {
-    for (const fnode of fnodes) {
-        if (!fnode) continue
+    for (const fnode of fnodes) _unmountNode(fnode)
+}
 
-        _disposeEffects(fnode)
+function _unmountNode(fnode) {
+    if (!fnode) return
 
-        if (fnode.node?.parentNode) {
-            fnode.node.parentNode.removeChild(fnode.node)
-        }
+    _disposeEffects(fnode)
 
-        if (fnode._ifBranchNodes) {
-            _unmountNodes(fnode._ifBranchNodes())
-        }
+    if (fnode.node?.parentNode) {
+        fnode.node.parentNode.removeChild(fnode.node)
+    }
 
-        if (fnode._getNodes) {
-            _unmountNodes(fnode._getNodes())
-        }
+    if (fnode._ifBranchNodes) {
+        _unmountNodes(fnode._ifBranchNodes())
+    }
+
+    if (fnode._getNodes) {
+        _unmountNodes(fnode._getNodes())
     }
 }
 
