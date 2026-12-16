@@ -5,7 +5,7 @@
 <h1 align="center">Fusée Framework</h1>
 
 <p align="center">
-  <strong>v2.7.3 — Signals-First JS Framework | Atomic Reactivity | Rust Compiler | Go Toolchain</strong>
+  <strong>v2.8 — Signals-First JS Framework | Atomic Reactivity | Rust Compiler | Go Toolchain</strong>
 </p>
 
 <br />
@@ -14,125 +14,74 @@ Fusée is a custom, high-performance fine-grained reactive JavaScript framework 
 
 ---
 
-## What's New in 2.7.3
+## What's New in 2.8
 
-- Added **Web Components**: `defineElement()` turns a fusée component into a native custom
-  element with reactive props synced to attributes, shadow DOM, scoped `css` styles, native
-  slots and DOM events. `toCustomElement()` converts existing components.
-- `provide()`/`inject()` work across custom elements, and interoperate with `@lit/context`
-  through the Context Protocol.
-- Server-side rendering of elements as declarative shadow DOM, in Node
-  (`renderElementsSSR()`) and in the Go SSR engine (elements are read from `app/elements`
-  by `npm run manifest`).
-- Added `fusee generate element <tag-name>`.
-- **Smaller bundles:** importing `fusee-framework` no longer copies the API onto `globalThis`,
-  so bundlers drop the modules an app doesn't use (a counter app went from 23.6 KB to
-  11.0 KB gzip). The auto-import preset now covers every export.
-  **Breaking:** code that calls the API with neither imports nor auto-imports (e.g. a plain
-  `<script>`) must add `import 'fusee-framework/globals'`.
-- Fixed: delegated events (`@click`) inside shadow roots; the first `:binding` on a tag being
-  ignored in string templates; content right after an `f-if` element being dropped by the
-  compiler; manifest pages in the Go dev server not receiving their `Load` data;
-  `fusee-framework` and `fusee-framework/server` failing to import in plain Node.
-- Fixed compiled templates (`.fusee` files and JSX `render()`): nested elements were flattened
-  into the component's container; `f-for` lists and `f-if` branches that were already non-empty
-  or true at mount rendered nothing; swapping two keyed rows had no effect; loops without
-  `:key` rendered only their last item.
-- `f-for` items now use the same syntax on the client, in SSR and in the Go engine:
-  `{{ row.id }}`. Compiled client templates used to need `{{ row().id }}`, which still works.
-- `f-for`: `:key` only identifies rows and is no longer rendered as a `key="…"` attribute (client,
-  SSR and the Go engine). A binding that reads exactly the key, like `{{ row.id }}` with
-  `:key="row.id"`, is read once instead of tracked.
-- `f-for` with `:key="row"` (the item itself as the key) passes each item as a plain value, with
-  no per-row signal. It is the fastest form for lists of immutable items, where a changed row is
-  a new object. Loops whose body calls `row()` keep the accessor form, so that code still works.
-- What each `:key` form costs per row, in compiled templates:
+**Breaking**
 
-  | Key | Per row | Use it when |
-  | --- | --- | --- |
-  | `:key="row"` | nothing extra: the item is a plain value | the same id never arrives as a new object (a changed row is a new item, or rows change through their own signals) |
-  | `:key="row.id"` | an item signal and its accessor, and the links of every binding that reads the item | the same id can arrive as a new object, and the row must show the new one |
-  | no `:key` | as `:key="row.id"`, keyed by position | the list is never reordered |
+- `fusee-framework` no longer copies its API onto `globalThis`. Code that uses the API with neither
+  imports nor auto-imports (a plain `<script>`, say) must add `import 'fusee-framework/globals'`.
+- `fusee-framework` is now the core only. The rest has its own entry: `/router`, `/store`, `/di`,
+  `/actions`, `/plugins`, `/server`, e.g. `import { createRouter } from 'fusee-framework/router'`.
+  `provide()` / `inject()` stay in the core; auto-imports and `fusee init` already use the new
+  entries. FREL, Comet and the Go SSR engine are no longer in the npm package: `fusee add frel | comet | server`.
 
-  `:key="row"` is the lightest. With `:key="row.id"` a row whose key stays the same picks up a
-  new item object through its signal; with `:key="row"` a new object is a new row.
-- A list change computes the keys of new items only: an item that is the same object as in
-  the last list keeps its key (compiled `:key="row"` and `:key="row.id"`-style property paths).
-  Swapping two rows of 10,000 computes 2 keys instead of 10,000. So, as for a binding that
-  reads the key, a key field must not be changed in place: give the row a new object.
-- A `:class` binding writes the element's class only when the class it computes changes, and
-  a template element whose first class is empty is not touched at all. Classes added from
-  outside (`classList.add`) are therefore kept until the binding's own class changes.
-- **Very long lists.** Past a few thousand rows the browser's layout and paint of every row cost
-  more than any framework work. Two ways out:
-  - `content-visibility: auto` lets the browser skip layout and paint of rows off screen, with
-    no framework code. It needs block-level rows (`li`, `div`); it has no effect on table rows.
-    ```css
-    .row { content-visibility: auto; contain-intrinsic-size: auto 32px; }
-    ```
-  - `f-virtual="<row height in px>"` on an `f-for` renders only the rows in view (plus 4 on
-    each side) between two spacer elements, in compiled templates (`.fusee`, the compiler
-    plugin); in JSX, `<VirtualFor each={rows} key={r => r.id} itemHeight={32}>`. Every row must
-    have that height (`f-virtual="0"` measures the first row). The list scrolls with its nearest
-    ancestor that has `overflow-y: auto` (give it a height), else with the page. Rows are
-    matched by key as in `f-for`, and a row's index is its position in the whole list. Works in
-    tables: the spacers are table rows. SSR renders every row; string templates ignore
-    `f-virtual` with a warning.
-    ```html
-    <div style="height: 600px; overflow-y: auto">
-      <table><tbody>
-        <tr f-for="row in rows" :key="row" f-virtual="30"><td>{{ row.label }}</td></tr>
-      </tbody></table>
-    </div>
-    ```
-- Rows keep less memory per binding: a text or attribute binding keeps its state on its effect
-  instead of in two closures, a binding that reads no signal (such as `{{ row.id }}` with
-  `:key="row"`) is not kept at all, and a compiled row collects its effects in one array of the
-  exact size. An fnode's `effects` may now hold effect nodes as well as cleanup functions:
-  dispose an entry with `disposeEffect()` from `fusee-framework/core/signal.js`.
-- Added `selector(source)`: `isSelected(key)` is true when the key equals the source's value, and
-  each reader subscribes to its own key, so changing the selection re-runs only the old and the
-  new row instead of every row. Import it explicitly (it is not auto-imported: `selector` is a
-  common variable name).
+**New**
 
-  ```js
-  import { signal, selector } from 'fusee-framework'
-  const selectedId = signal(null)
-  const isSelected = selector(selectedId)
-  // template: <tr f-for="row in rows" :key="row.id" :class="isSelected(row.id) ? 'active' : ''">
-  ```
-- Fixed template expressions in compiled templates, SSR and string templates: names after `?`/`:`
-  in a ternary, names next to a written-out `_ctx.`, `{ on: flag, off }` class objects (they
-  rendered nothing), text inside strings and template literals, arrow function parameters
-  (`items.filter(x => x.done)`), and `true`/`Math.max(…)` read as component fields. Inline
-  handlers now run against the component: `@click="pick(row.id)"` and
-  `@click="count(count() + 1)"` used to throw, `@click="store.save"` is called with the event,
-  and `@click="(e) => pick(e)"` is used as the handler. In SSR, `row()` and `count()` no longer
-  throw, and in string templates `row.id` works when the component also has an `id`.
-- Added `defineCompiledComponent()` for components with a compiled `render`: it leaves the
-  runtime template compiler out of the bundle (a counter component: 11.9 KB → 6.4 KB gzip).
-  JSX components use it automatically.
-- Fixed the JSX runtime: it failed to load (wrong import path), and text and `{expression}`
-  children were not rendered.
-- Fixed dependency tracking in f-for for h.js
-- Fixed shipping of intended libraries into separated dedicated libraries in npm (like router, di, store, etc.).
-  `fusee-framework` is now the core only (reactivity, components, elements, templates,
-  `createApp`). The rest has its own entry point:
+- **Web Components:** `defineElement()` turns a component into a native custom element (props
+  synced to attributes, shadow DOM, scoped `css`, slots, DOM events); `toCustomElement()` converts
+  existing ones. `provide()` / `inject()` work across elements (and with `@lit/context`), SSR renders
+  them as declarative shadow DOM in Node and in the Go engine, and `fusee generate element <tag-name>`
+  scaffolds one.
+- **`selector(source)`:** `isSelected(key)` subscribes each reader to its own key, so changing the
+  selection re-runs only the old and the new row, not every row. Import it explicitly.
+- **`f-virtual="<row height in px>"`** on an `f-for` (JSX: `<VirtualFor … itemHeight={32}>`) renders
+  only the rows in view. With 100,000 rows, create takes 49 ms instead of 2,935 ms and the heap is
+  15.7 MB instead of 58.1 MB. Rows must share one height; compiled templates only. For block-level
+  rows, CSS `content-visibility: auto` is the no-JavaScript alternative.
+- **`defineCompiledComponent()`** leaves the runtime template compiler out of the bundle (a counter
+  component: 11.9 KB → 6.4 KB gzip). JSX components use it automatically.
+- **`f-for` keys:** `:key="row"` (the item itself) passes plain values with no per-row signal, the
+  lightest form for immutable items; use `:key="row.id"` when the same id can arrive as a new object.
+  `:key` is no longer rendered as an attribute, and `{{ row.id }}` is the same syntax on the client,
+  in SSR and in the Go engine.
 
-  | Entry                     | Exports                                                              |
-  | ------------------------- | -------------------------------------------------------------------- |
-  | `fusee-framework/router`  | `createRouter`, `navigate`, `generateRoutes`, guards, route signals  |
-  | `fusee-framework/store`   | `defineStore`, `storeToRefs`, `useNestedStore`, store plugins        |
-  | `fusee-framework/di`      | `InjectionToken`, `provideGlobal`, `EnvironmentInjector`             |
-  | `fusee-framework/actions` | `defineAction`, `createActionProxy`, `useAction` (client side)       |
-  | `fusee-framework/plugins` | `defineFuseePlugin` and the other plugin descriptors                 |
-  | `fusee-framework/server`  | Node: `handleActionRequest`, SSR helpers, `generateManifest`         |
+**Performance** (measured on 15 Dec, 10,000 rows, compared with before these changes)
 
-  **Breaking:** import these from their entry, e.g.
-  `import { createRouter } from 'fusee-framework/router'`. Auto-imports and new projects from
-  `fusee init` already do. `provide()` / `inject()` stay in the core.
-  FREL, Comet and the Go SSR engine are no longer in the npm package: install them with
-  `fusee add frel | comet | server`.
+- **Smaller bundles:** importing `fusee-framework` no longer touches `globalThis`, so bundlers drop
+  what an app doesn't use (a counter app: 23.6 KB → 11.0 KB gzip).
+- **Less memory per row, about 1,064 → 629 bytes:** a binding keeps its state on its effect instead
+  of in two closures, a binding that reads no signal isn't kept, and a row collects its effects in
+  one array of the exact size.
+- **Keys of new items only:** an item that is the same object as in the last list keeps its key, so
+  swapping two rows of 10,000 computes 2 keys instead of 10,000. A key field must not be changed in
+  place: give the row a new object.
+- **`:class` writes only when the computed class changes.** Classes added from outside
+  (`classList.add`) are kept until then.
+- **Script time:** create −29%, replace −16%, append −24%, clear −7%.
+- **No leftovers:** removed rows and `selector` keys are freed; the heap after 5× create + clear is
+  about 1.3 MB at every size from 1,000 to 100,000 rows.
+
+**Fixed**
+
+- **Effects that re-run** now dispose the effects they created and run their `onCleanup` callbacks
+  first (`watch()` callbacks too). Before, those were kept alive until the owner was disposed.
+- **`f-once`** reads its values once on every path (compiled, SSR, string templates) and is never
+  hoisted or shared; an `f-if` or `f-for` source on the same element is frozen too.
+- **A newline right after `<pre>`, `<listing>` or `<textarea>`** is dropped on every path, as the HTML
+  parser does.
+- **Go SSR engine:** expressions evaluate like the client (calls, arrow functions, template literals,
+  `?.`, strict `===`, `row()` / `count()`), and anything it can't read is an error instead of being
+  silently dropped. The JS `compileSSR` now uses the Rust compiler too.
+- **Template expressions** in compiled, SSR and string templates: names in ternaries, class objects,
+  arrow parameters, text inside strings, `Math.max(…)`, and inline handlers such as
+  `@click="pick(row.id)"` and `@click="count(count() + 1)"`.
+- **Compiled templates and JSX:** nested elements were flattened, `f-for` / `f-if` that were already
+  non-empty or true at mount rendered nothing, swapping keyed rows did nothing, loops without `:key`
+  rendered only their last item; the JSX runtime failed to load and dropped text and `{expression}`
+  children; `f-for` dependency tracking in `h.js`.
+- **Smaller fixes:** delegated `@click` inside shadow roots, the first `:binding` on a tag in string
+  templates, content after an `f-if` element, `Load` data for manifest pages in the Go dev server, and
+  importing `fusee-framework` and `fusee-framework/server` in plain Node.
 
 ## Quick Start
 
@@ -629,9 +578,32 @@ JS heap after a forced garbage collection:
 Up to 2.7.1, `f-for` kept every row it had ever rendered reachable, so each create + clear
 cycle left about 1.9 MB behind. Removed rows are now freed.
 
-A ranking against React, Vue, Angular, Svelte, Solid, Preact, Qwik, Lit and Mithril with this
-method is being re-measured. The previous ranking measured each operation plus two animation
-frames, so frame timing (about 33 ms) hid most of the differences between frameworks.
+### Scaling with the number of rows
+
+The same operations from 1,000 up to 100,000 rows, Fusée only. Per-row cost stays in a narrow band
+(clear about 14–18 µs per row, create 25–37 µs), memory grows by about 630 bytes per row, and the
+heap after 5× create + clear is the same 1.3 MB at every size, so nothing is retained.
+
+![Fusée from 1,000 to 100,000 rows: time per operation, time per row and heap](./assets/charts/fusee-scaling.png)
+
+The sizes were measured in separate sessions, and absolute times move by tens of percent between
+sessions depending on the state of the laptop. Compare the shape of each curve, not one chart
+against another. The higher per-row cost for create, replace and append at 35,000 to 75,000 rows
+comes from a different session than the sizes around it.
+
+### Against other frameworks
+
+Overall score at 7,500 to 25,000 rows: the weighted geometric mean of each test's median relative
+to the fastest framework in that test, over the eight tests of the benchmark runner (1.00x means
+fastest in every test). Fusée is second at every size, behind Vanilla JS, and level with
+it at 20,000 rows (1.07x each). It is ahead of Solid, Vue, Svelte, Angular and React.
+
+![Overall score of Fusée, Vanilla JS, Solid, Vue, Svelte, Angular and React at 7,500 to 25,000 rows](./assets/charts/framework-comparison.png)
+
+The chart covers the frameworks in the current benchmark runs. Preact, Qwik, Lit and Mithril are
+not part of it. The 15,000 and 20,000 row points use a newer Fusée run with the other frameworks
+from an earlier run of the same size. The previous ranking measured each operation plus two
+animation frames, so frame timing (about 33 ms) hid most of the differences between frameworks.
 
 ### Bundle size
 

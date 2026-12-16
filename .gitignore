@@ -61,3 +61,5 @@ framework/core/rust-compiler/Cargo.lock
 PERFORMANCE_PLAN.md
 PERFORMANCE_IMPROVEMENTS.md
 PERFORMANCE_PLAN_2.md
+cercetare.md
+assets/*
