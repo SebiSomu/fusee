@@ -584,7 +584,7 @@ The same operations from 1,000 up to 100,000 rows, Fusée only. Per-row cost sta
 (clear about 14–18 µs per row, create 25–37 µs), memory grows by about 630 bytes per row, and the
 heap after 5× create + clear is the same 1.3 MB at every size, so nothing is retained.
 
-![Fusée from 1,000 to 100,000 rows: time per operation, time per row and heap](./assets/charts/fusee-scaling.png)
+![Fusée from 1,000 to 100,000 rows: time per operation, time per row and heap](./assets/charts/fusee-rows.png)
 
 The sizes were measured in separate sessions, and absolute times move by tens of percent between
 sessions depending on the state of the laptop. Compare the shape of each curve, not one chart
@@ -598,7 +598,7 @@ to the fastest framework in that test, over the eight tests of the benchmark run
 fastest in every test). Fusée is second at every size, behind Vanilla JS, and level with
 it at 20,000 rows (1.07x each). It is ahead of Solid, Vue, Svelte, Angular and React.
 
-![Overall score of Fusée, Vanilla JS, Solid, Vue, Svelte, Angular and React at 7,500 to 25,000 rows](./assets/charts/framework-comparison.png)
+![Overall score of Fusée, Vanilla JS, Solid, Vue, Svelte, Angular and React at 7,500 to 25,000 rows](./assets/charts/framework-score.png)
 
 The chart covers the frameworks in the current benchmark runs. Preact, Qwik, Lit and Mithril are
 not part of it. The 15,000 and 20,000 row points use a newer Fusée run with the other frameworks
