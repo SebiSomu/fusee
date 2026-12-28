@@ -77,12 +77,18 @@ function toSSRComponents(components, tagName) {
         const options = components[name]?._options
         if (!options) continue
         out[name] = {
-            setup: options.setup || (() => ({})),
+            setup: (props, ctx) => {
+                const state = options.setup ? options.setup(props, ctx) : {}
+                const resolved = state && typeof state === 'object' ? state : {}
+                if (!('props' in resolved)) resolved.props = props
+                return resolved
+            },
             renderSSR: (state) => {
                 const nested = toSSRComponents(options.components, tagName)
                 if (options.renderSSR) return options.renderSSR(state, nested)
-                if (typeof state?.template !== 'string') return ''
-                return getTemplateRenderer(state.template, tagName)(state, nested)
+                const template = options.template ?? state?.template
+                if (typeof template !== 'string') return ''
+                return getTemplateRenderer(template, tagName)(state, nested)
             }
         }
     }
@@ -134,12 +140,13 @@ async function renderShadowContent(definition, attrs) {
         if (state && typeof state === 'object') state._slots = SSR_SLOT_OUTLETS
 
         const components = toSSRComponents(instance._components, definition.tagName)
-        const { renderSSR } = definition.componentOptions
+        const { renderSSR, template: optionTemplate } = definition.componentOptions
+        const template = optionTemplate ?? state?.template
         let html = ''
         if (typeof renderSSR === 'function') {
             html = await renderSSR(state, components)
-        } else if (typeof state?.template === 'string') {
-            html = await getTemplateRenderer(state.template, definition.tagName)(state, components)
+        } else if (typeof template === 'string') {
+            html = await getTemplateRenderer(template, definition.tagName)(state, components)
         }
         return { html, extraAttrs }
     } finally {

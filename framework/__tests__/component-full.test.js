@@ -2,6 +2,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import {
     defineComponent,
+    defineCompiledComponent,
     defineAsyncComponent,
     getCurrentInstance,
     setCurrentInstance,
@@ -667,6 +668,114 @@ describe('defineAsyncComponent()', () => {
 
         unmount()
         expect(unmountSpy).toHaveBeenCalled()
+    })
+
+})
+
+// ─────────────────────────────────────────────
+// TEMPLATE OPTION & AUTOMATIC PROPS
+// ─────────────────────────────────────────────
+
+describe('template option & automatic props', () => {
+
+    beforeEach(() => {
+        mountTemplate.mockClear()
+    })
+
+    it('renders options.template and exposes props automatically when setup only returns what it creates', () => {
+        const vent = vi.fn()
+        const Gauge = defineComponent({
+            props: {
+                label: { type: String, required: true },
+                value: { type: Number, default: 0 },
+                max: { type: Number, default: 100 }
+            },
+            template: '<div>{{ props.label }}: {{ props.value }}/{{ props.max }}</div>',
+            setup() {
+                return { vent }
+            }
+        })
+
+        const { render, instance } = Gauge({ label: 'Fuel', value: 42 })
+        render(makeContainer())
+
+        expect(mountTemplate).toHaveBeenCalledWith(
+            '<div>{{ props.label }}: {{ props.value }}/{{ props.max }}</div>',
+            expect.any(Object),
+            expect.objectContaining({
+                vent,
+                props: instance.props
+            }),
+            expect.any(Object)
+        )
+        expect(instance.state.props.label).toBe('Fuel')
+        expect(instance.state.props.value).toBe(42)
+        expect(instance.state.props.max).toBe(100)
+    })
+
+    it('works when setup is omitted or returns undefined', () => {
+        const NoSetup = defineComponent({
+            props: ['title'],
+            template: '<h1>{{ props.title }}</h1>'
+        })
+        const { render: render1 } = NoSetup({ title: 'Hello' })
+        render1(makeContainer())
+        expect(mountTemplate.mock.calls[0][0]).toBe('<h1>{{ props.title }}</h1>')
+        expect(mountTemplate.mock.calls[0][2].props.title).toBe('Hello')
+
+        const VoidSetup = defineComponent({
+            props: ['title'],
+            template: '<p>{{ props.title }}</p>',
+            setup() { /* side effects only */ }
+        })
+        const { render: render2 } = VoidSetup({ title: 'World' })
+        render2(makeContainer())
+        expect(mountTemplate.mock.calls[1][0]).toBe('<p>{{ props.title }}</p>')
+        expect(mountTemplate.mock.calls[1][2].props.title).toBe('World')
+    })
+
+    it('prefers options.template over setup().template', () => {
+        const Comp = defineComponent({
+            template: '<div>option</div>',
+            setup: () => ({ template: '<div>setup</div>' })
+        })
+        Comp().render(makeContainer())
+        expect(mountTemplate.mock.calls[0][0]).toBe('<div>option</div>')
+    })
+
+    it('keeps custom props returned by setup() instead of overwriting', () => {
+        const customProps = { wrapped: true }
+        const Comp = defineComponent({
+            props: ['a'],
+            template: '<div></div>',
+            setup: () => ({ props: customProps })
+        })
+        const { render, instance } = Comp({ a: 1 })
+        render(makeContainer())
+        expect(instance.state.props).toBe(customProps)
+    })
+
+    it('keeps reactive getters on auto-exposed props', () => {
+        const val = signal(1)
+        const props = {}
+        Object.defineProperty(props, 'count', { get: () => val(), enumerable: true })
+        const Comp = defineComponent({
+            props: ['count'],
+            template: '<span>{{ props.count }}</span>',
+            setup: () => ({})
+        })
+        const { instance } = Comp(props)
+        expect(instance.state.props.count).toBe(1)
+        val(99)
+        expect(instance.state.props.count).toBe(99)
+    })
+
+    it('throws in defineCompiledComponent when options.template is provided', () => {
+        const Comp = defineCompiledComponent({
+            template: '<div>nope</div>',
+            setup: () => ({})
+        })
+        expect(() => Comp().render(makeContainer())).toThrow(/defineCompiledComponent/)
     })
 
 })

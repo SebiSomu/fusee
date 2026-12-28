@@ -82,8 +82,10 @@ export interface ElementOptions<P extends ElementPropSchema = any, TProps = Infe
     styles?: ElementStyles
     /** Shadow root mode (default 'open'), attachShadow() options, or false to render into the host. */
     shadow?: ShadowOption
+    /** String template rendered into the element (or its shadow root). */
+    template?: string
     components?: Record<string, ComponentFactory<any>>
-    setup?: (props: Readonly<TProps>, ctx: ElementSetupContext<TProps>) => ComponentResult | Record<string, any>
+    setup?: (props: Readonly<TProps>, ctx: ElementSetupContext<TProps>) => ComponentResult | Record<string, any> | void
     render?: (state: any, components: Record<string, ComponentFactory<any>>) => any[]
     /** Compiled SSR render function, used by renderElementsSSR() instead of compiling the string template. */
     renderSSR?: (state: any, components: Record<string, any>) => string | Promise<string>

@@ -64,8 +64,10 @@ export async function renderComponentSSR(componentDef, props, slots, scopeId) {
     if (!componentDef) return ''
 
     return withSignalScope(scopeId, async () => {
-        const state = componentDef.setup(props, { emit: () => {}, slots })
-        const resolvedState = state && typeof state.then === 'function' ? await state : state
+        const state = componentDef.setup ? componentDef.setup(props, { emit: () => {}, slots }) : {}
+        const rawState = state && typeof state.then === 'function' ? await state : state
+        const resolvedState = rawState && typeof rawState === 'object' ? rawState : {}
+        if (!('props' in resolvedState)) resolvedState.props = props
         return componentDef.renderSSR(resolvedState, componentDef.components || {})
     })
 }

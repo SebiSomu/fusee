@@ -94,15 +94,17 @@ function serializeElement(definition, filePath) {
         Object.defineProperty(propsView, def.name, { value: resolveDefault(def), enumerable: true })
     }
 
-    let template
-    const { state, dispose } = runElementSetup(definition, propsView)
-    try {
-        template = state?.template
-    } finally {
-        dispose()
+    let template = definition.componentOptions?.template
+    if (typeof template !== 'string') {
+        const { state, dispose } = runElementSetup(definition, propsView)
+        try {
+            template = state?.template
+        } finally {
+            dispose()
+        }
     }
     if (typeof template !== 'string') {
-        console.log(`ℹ️ [Fusee Manifest] Skipped <${tagName}> (Go SSR needs a string template from setup())`)
+        console.log(`ℹ️ [Fusee Manifest] Skipped <${tagName}> (Go SSR needs a string template option or a string template from setup())`)
         return null
     }
 

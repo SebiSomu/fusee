@@ -33,14 +33,15 @@ export type ComponentInstance = {
 }
 
 export type ComponentResult = {
-    template: string
+    template?: string
     [key: string]: any
 }
 
 export type ComponentOptions<TProps = ComponentProps, P = PropSchema> = {
     props?: P
+    template?: string
     components?: Record<string, ComponentFactory<any>>
-    setup: (props: TProps, ctx: SetupContext) => ComponentResult
+    setup?: (props: TProps, ctx: SetupContext) => ComponentResult | Record<string, any> | void
     render?: (state: any, components: Record<string, ComponentFactory<any>>) => any[]
 }
 

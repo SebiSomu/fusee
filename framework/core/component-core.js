@@ -230,15 +230,15 @@ export function createComponentDefinition(options, templateMounter) {
         currentInstance = instance
         let result
         try {
-            result = runInContext(instance._injector, () => {
+            const rawResult = runInContext(instance._injector, () => {
                 return options.setup ? options.setup(instance.props, { emit, slots }) : {}
             })
+            result = rawResult && typeof rawResult === 'object' ? rawResult : {}
             instance.state = result
-            if (result && typeof result === 'object') {
-                result._instance = instance
-                // _nativeSlots: rendered into a shadow root, where the browser distributes slots.
-                if (options._nativeSlots) result._slots = NATIVE_SLOT_OUTLETS
-            }
+            if (!('props' in result)) result.props = instance.props
+            result._instance = instance
+            // _nativeSlots: rendered into a shadow root, where the browser distributes slots.
+            if (options._nativeSlots) result._slots = NATIVE_SLOT_OUTLETS
         } finally {
             currentInstance = previousInstance
         }
@@ -262,11 +262,11 @@ export function createComponentDefinition(options, templateMounter) {
                         if (fnode.effects) instance._effects.push(...fnode.effects)
                     }
                 } else if (!templateMounter) {
-                    if (result?.template) {
-                        throw new Error('[fusée] defineCompiledComponent(): setup() returned a string `template`. Pass a compiled `render` function, or use defineComponent() for string templates.')
+                    if (options.template || result?.template) {
+                        throw new Error('[fusée] defineCompiledComponent(): string `template` is not supported. Pass a compiled `render` function, or use defineComponent() for string templates.')
                     }
                 } else {
-                    const template = result?.template || ''
+                    const template = options.template ?? result?.template ?? ''
                     const resolvedTemplate = options._nativeSlots ? template : resolveSlots(template, slots)
                     const { effects } = templateMounter(
                         resolvedTemplate,
