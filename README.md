@@ -5,7 +5,7 @@
 <h1 align="center">Fusée Framework</h1>
 
 <p align="center">
-  <strong>v2.8.1 — Signals-First JS Framework | Atomic Reactivity | Rust Compiler | Go Toolchain</strong>
+  <strong>v2.8.2 — Signals-First JS Framework | Atomic Reactivity | Rust Compiler | Go Toolchain</strong>
 </p>
 
 <br />
@@ -14,7 +14,7 @@ Fusée is a custom, high-performance fine-grained reactive JavaScript framework 
 
 ---
 
-## What's New in 2.8.0
+## What's New in 2.8.2
 
 **Breaking**
 
@@ -27,6 +27,9 @@ Fusée is a custom, high-performance fine-grained reactive JavaScript framework 
 
 **New**
 
+- **Component `template` option:** components and elements can now use `template: '...'` directly
+  in their options, while `setup()` is optional. Declared props are also available automatically
+  as `props` in the template and SSR state.
 - **Web Components:** `defineElement()` turns a component into a native custom element (props
   synced to attributes, shadow DOM, scoped `css`, slots, DOM events); `toCustomElement()` converts
   existing ones. `provide()` / `inject()` work across elements (and with `@lit/context`), SSR renders
